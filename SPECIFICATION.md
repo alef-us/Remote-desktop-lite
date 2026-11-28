@@ -1,6 +1,6 @@
 # Remote Desktop Lite — Specification
 
-Status: working draft for agreement; only the local Phase 1 spike is implemented.
+Status: working draft for agreement; Phase 1 is conditionally accepted and a Phase 2 loopback prototype works.
 Plan: [roadmap](ROADMAP.md).
 
 Explicit user decisions take precedence. Assistant suggestions are not chosen stack or approved requirements.
@@ -55,14 +55,17 @@ on the network.
 - Connection and error logs without screen content, input, tokens or keys.
 - Do not bypass UAC, Secure Desktop or Windows privilege boundaries.
 
-## 5. Architecture direction (no stack chosen yet)
+## 5. Architecture direction (provisional spike stack)
 
 Logical roles: **Host** (capture, allowed input, session control), **Controller** (display, input capture,
 connection request), **Signaling** (connection negotiation, not desktop transport), **Relay** (traffic when a
 direct path is impossible).
 
 Candidates: C#/.NET for the host, Windows Graphics Capture, SendInput, WebRTC, ASP.NET Core for signaling,
-coturn for TURN. Versions, UI, WebRTC library and codec are not chosen; they depend on a working transport spike.
+coturn for TURN. The Phase 2 spike uses SIPSorcery, software VP8 and a native .NET viewer.
+Hardware H.264 is an optional future acceleration candidate, not a current requirement; its availability
+and benefit on the target host remain unverified. See the decision and deferred validation in the roadmap.
+The spike stack is not yet a validated release architecture.
 
 Connection hypothesis: outbound connections, ICE/STUN for a direct path, TURN as a fallback. TURN does not
 guarantee operation in every network; restrictive outbound policies need separate tests.
@@ -75,9 +78,9 @@ The home computer does not host the public page.
 
 | Question | When |
 |---|---|
-| Browser, Windows-native or staged controller client | Transport spike, before network MVP |
+| Controller client | Native .NET selected for the spike; browser comparison deferred |
 | UI and supported Windows/.NET versions | Before extending the local spike |
-| WebRTC library, codec, frame path to encoder | Transport spike |
+| WebRTC library, codec, frame path to encoder | SIPSorcery/software VP8 for the spike; release suitability and optional hardware H.264 remain to be validated |
 | VPS or managed services; cost, region, relay traffic limits | Before internet tests |
 | First-release authentication, pairing, server trust model | Before first network control |
 | Key storage and unattended-access protocol | Before trusted devices |

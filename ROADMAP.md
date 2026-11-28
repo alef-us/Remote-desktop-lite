@@ -89,17 +89,55 @@ Decisions for the first iteration:
 - Host: SIPSorcery (pure .NET WebRTC) with software VP8 encoding. A working pipeline comes first.
 - Client: native .NET viewer first; a browser viewer may be compared later.
 - Signaling: a trivial local TCP channel between two processes (no hosting yet).
-- Deferred: hardware H.264 encoding (Media Foundation / NVENC) and native libwebrtc. No maintained .NET
-  wrapper for libwebrtc on Windows exists, so a self-build would be needed. Evaluate only if software
-  encoding is insufficient (CPU, quality, latency).
+- Encoding decision (2026-11-28): keep software VP8 for the current spike. Hardware H.264 is an optional
+  acceleration candidate, not a prerequisite for continuing development; see the decision below.
+- Native libwebrtc is not selected. A maintained Windows/.NET wrapper has not been established in this
+  investigation; hardware encoding does not itself require switching away from SIPSorcery.
 
 Progress (project `src/RemoteDesktop.Transport`, run `RemoteDesktop.Transport.exe host` and `... viewer`):
 - Working loopback: Phase 1 capture -> VP8 (libvpx via SIPSorceryMedia.Encoders 10.0.4) -> SIPSorcery WebRTC -> native
   WinForms viewer, 1920x1080, two local processes, TCP signaling.
-- First numbers (software VP8, debug build, loopback): ~13 FPS limited by encoding at ~35-40 ms/frame on one thread;
-  host CPU 8-12% of all cores; the viewer decodes ~13 FPS. Not yet measured: end-to-end latency, bitrate, quality.
+- First numbers (software VP8, debug build, loopback): ~13 FPS at a configured send limit of 15 FPS;
+  the measured encode-and-send section takes ~35-40 ms/frame. This does not establish encoding as the sole
+  bottleneck: capture cadence, scheduling and sending also affect throughput, and WGC emits changed frames.
+  Host CPU was 8-12% of all cores; the viewer decodes ~13 FPS. Not yet measured: end-to-end latency, bitrate, quality.
 - Note: `SIPSorceryMedia.Encoders` 0.0.13 is binary-incompatible with SIPSorcery 10.x (different VideoCodecsEnum
   values, missing converter methods); use 10.0.4.
+
+#### Hardware H.264 decision
+
+**Not required now; retain it as an optional future acceleration path.** No agreed FPS, latency or quality
+target has failed, and the short debug loopback run cannot justify a mandatory codec migration.
+H.264 is a codec; hardware acceleration is a separate capability and does not guarantee better quality
+or lower end-to-end latency.
+
+- The current machine exposes virtual AWS display adapters in the Windows inventory. Hardware H.264
+  availability is **unverified**, not proven absent; adapter names alone cannot establish encoder support.
+- First candidate: enumerate H.264 hardware encoder MFTs with Media Foundation
+  (`MFTEnumEx`, `MFT_ENUM_FLAG_HARDWARE`), then activate and test an encoder on the actual host.
+  A software Media Foundation H.264 encoder is not evidence of hardware acceleration.
+- Prefer Media Foundation as the first Windows integration candidate; consider direct NVENC only when
+  an eligible NVIDIA GPU is confirmed and there is a measured reason for a vendor-specific integration.
+- A future H.264 experiment must cover frame conversion (for example BGRA to NV12), low-latency settings,
+  WebRTC codec negotiation/packetization, keyframes and a compatible decoder in the native .NET viewer.
+  Replacing just the host encoder is insufficient. The current bitmap/readback path is not zero-copy.
+- Adopt hardware H.264 only after comparable runs on the target hardware show a useful improvement against
+  agreed targets. Preserve VP8 for machines without usable acceleration; report the selected codec and
+  any fallback explicitly. No H.264 implementation is included in this decision.
+
+References: [Microsoft H.264 encoder](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-encoder)
+and [Media Foundation encoder enumeration](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/nf-mfapi-mftenumex).
+
+#### Technical debt / deferred validation (Phase 2)
+
+Deferred by the user on 2026-11-28; Phase 2 remains a working prototype, not fully validated.
+
+1. **Latency, quality and report.** Measure capture-to-display latency, bitrate and text/motion quality;
+   agree numeric targets and record a reproducible report before claiming release-quality viewing.
+2. **FPS and pipeline improvements.** Profile capture, conversion, encoding, sending and rendering separately
+   in a Release build. Evaluate bounded encode/send separation and resolution/bitrate adjustments only after
+   identifying the bottleneck; do not create an unbounded frame queue.
+3. **Browser viewer comparison.** Optional later comparison; native .NET remains the selected client.
 
 ### 3. Attended access over LAN
 
