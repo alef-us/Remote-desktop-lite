@@ -85,6 +85,22 @@ Check compatibility of the Windows host, WebRTC library, video encoder and clien
 native clients based on a working experiment. Start with local processes and viewing only. Result:
 a transmitted image and a justified stack choice. Remote input is not needed yet.
 
+Decisions for the first iteration:
+- Host: SIPSorcery (pure .NET WebRTC) with software VP8 encoding. A working pipeline comes first.
+- Client: native .NET viewer first; a browser viewer may be compared later.
+- Signaling: a trivial local TCP channel between two processes (no hosting yet).
+- Deferred: hardware H.264 encoding (Media Foundation / NVENC) and native libwebrtc. No maintained .NET
+  wrapper for libwebrtc on Windows exists, so a self-build would be needed. Evaluate only if software
+  encoding is insufficient (CPU, quality, latency).
+
+Progress (project `src/RemoteDesktop.Transport`, run `RemoteDesktop.Transport.exe host` and `... viewer`):
+- Working loopback: Phase 1 capture -> VP8 (libvpx via SIPSorceryMedia.Encoders 10.0.4) -> SIPSorcery WebRTC -> native
+  WinForms viewer, 1920x1080, two local processes, TCP signaling.
+- First numbers (software VP8, debug build, loopback): ~13 FPS limited by encoding at ~35-40 ms/frame on one thread;
+  host CPU 8-12% of all cores; the viewer decodes ~13 FPS. Not yet measured: end-to-end latency, bitrate, quality.
+- Note: `SIPSorceryMedia.Encoders` 0.0.13 is binary-incompatible with SIPSorcery 10.x (different VideoCodecsEnum
+  values, missing converter methods); use 10.0.4.
+
 ### 3. Attended access over LAN
 
 Add the input channel, session establishment, participant verification, host confirmation, an active-session
