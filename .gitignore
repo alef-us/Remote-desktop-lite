@@ -55,3 +55,8 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# Local working files (Russian)
+ROADMAP_ru.md
+SPECIFICATION_ru.md
+RemoteDesktop_Lite_discussion_GPT.md

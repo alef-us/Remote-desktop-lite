@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/RemoteDesktop.Spike/RemoteDesktop.Spike.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/RemoteDesktop.Spike.Tests/RemoteDesktop.Spike.Tests.csproj" />
+  </Folder>
+</Solution>
