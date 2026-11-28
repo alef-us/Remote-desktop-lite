@@ -7,37 +7,58 @@ static class Program
     {
         if (args.Length == 0 || args[0] is not ("host" or "viewer"))
         {
-            Console.WriteLine("Usage: RemoteDesktop.Transport host   [--port 9000] [--fps 15] [--seconds 0]");
-            Console.WriteLine("       RemoteDesktop.Transport viewer [--port 9000] [--address 127.0.0.1]");
+            Console.WriteLine("Usage: RemoteDesktop.Transport host [--bind 127.0.0.1] [--port 9477] [--fps 15] [--seconds 0]");
+            Console.WriteLine("       RemoteDesktop.Transport viewer [--port 9477] [--address 127.0.0.1]");
             return 2;
         }
 
-        int port = Arg(args, "--port", 9000);
+        int port = Arg(args, "--port", 9477);
         ApplicationConfiguration.Initialize();
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
         try
         {
+            if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
             if (args[0] == "host")
-                return new HostApp(port, Arg(args, "--fps", 15), Arg(args, "--seconds", 0)).RunAsync(cts.Token).GetAwaiter().GetResult();
-            return ViewerApp.Run(Arg(args, "--address", "127.0.0.1"), port, cts.Token);
+            {
+                int fps = Arg(args, "--fps", 15), seconds = Arg(args, "--seconds", 0);
+                if (fps is < 1 or > 60 || seconds < 0) throw new ArgumentException("FPS must be 1..60; seconds must be nonnegative.");
+                using var host = new HostApp(System.Net.IPAddress.Parse(Arg(args, "--bind", "127.0.0.1")), port, fps, seconds);
+                cts.Token.Register(() => host.BeginInvoke(host.Close));
+                Application.Run(host);
+                return host.ExitCode;
+            }
+            using var viewer = new ViewerApp(Arg(args, "--address", "127.0.0.1"), port);
+            cts.Token.Register(() => viewer.BeginInvoke(viewer.Close));
+            Application.Run(viewer);
+            return viewer.ExitCode;
         }
         catch (OperationCanceledException)
         {
             return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("Startup failed: " + ex.Message);
+            return 1;
         }
     }
 
     static int Arg(string[] args, string name, int fallback)
     {
         int i = Array.IndexOf(args, name);
-        return i >= 0 && i + 1 < args.Length && int.TryParse(args[i + 1], out var v) ? v : fallback;
+        if (i < 0) return fallback;
+        if (i + 1 >= args.Length || !int.TryParse(args[i + 1], out var value))
+            throw new ArgumentException("Invalid value for " + name);
+        return value;
     }
 
     static string Arg(string[] args, string name, string fallback)
     {
         int i = Array.IndexOf(args, name);
-        return i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback;
+        if (i < 0) return fallback;
+        if (i + 1 >= args.Length) throw new ArgumentException("Missing value for " + name);
+        return args[i + 1];
     }
 }

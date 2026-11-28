@@ -1,6 +1,7 @@
 # Remote Desktop Lite — Specification
 
-Status: working draft for agreement; Phase 1 is conditionally accepted and a Phase 2 loopback prototype works.
+Status: working draft for agreement; Phase 1 is conditionally accepted and Phase 3 has a locally tested
+attended prototype. Two-PC LAN acceptance and deferred validation are still pending.
 Plan: [roadmap](ROADMAP.md).
 
 Explicit user decisions take precedence. Assistant suggestions are not chosen stack or approved requirements.
@@ -33,14 +34,33 @@ session tokens are not decided yet.
 - Windows lock, user sign-out and Secure Desktop stop or suspend control with a clear status; control
   never resumes automatically without checking permission.
 
+### LAN prototype exception and reconnect policy (agreed 2026-11-28)
+
+- The Phase 3 prototype assumes an isolated, trusted LAN. TLS for signaling and persistent device identity
+  are deferred; WebRTC encryption for video and DataChannel remains enabled. This is not an internet-ready
+  or unattended-access security model. Unprotected signaling permits interception and session substitution,
+  including theft of a reconnect secret; the LAN assumption does not eliminate these risks.
+- Initial viewing and control still require explicit host confirmation.
+- On a network interruption, stop input immediately and release held keys/buttons. Retain the host-side
+  permission for **5 minutes from the detected interruption**, allowing the same client to resume without
+  another host confirmation only after proving possession of a session-bound reconnect secret.
+  An IP address alone is not proof. Failed reconnect attempts do not extend the deadline.
+- Resume is limited to the previously approved permissions and monitor; it is not a new approval or pairing.
+  Bind the replacement WebRTC connection to the resumed session before accepting input or sending screen data.
+- Expiry, explicit permission revocation, local disconnect, Windows lock, sign-out, or host application exit
+  invalidate permission and the reconnect secret immediately. Reopening the application requires new approval.
+- The five-minute window is a project policy, not a universal networking best practice.
+- Protected signaling and participant authentication must be implemented before internet access.
+
 Out of scope for the first release: unattended access, Windows service, lock screen/UAC control, several
 operators or monitors at once, file transfer, clipboard sharing, audio, session recording, remote printing.
 Wake-on-LAN is deferred (late phase or a separate utility).
 
 ## 4. Minimum security requirements (proposal)
 
-Security is introduced before the first network control, not as a final add-on. The local spike must not listen
-on the network.
+The following requirements apply to the first internet release. Phase 3 has the explicitly limited LAN
+prototype exception above; security work is not deferred beyond that boundary. The Phase 1 local spike
+must not listen on the network.
 
 - Only explicit permission on the host; no permission means denial.
 - Permission is bound to a specific session and client.
@@ -87,8 +107,12 @@ The home computer does not host the public page.
 | FPS, latency, CPU/GPU, memory targets | After spike measurements, before release acceptance |
 | Behaviour on network loss, lock, user-session change | Before release acceptance |
 
-A Windows service is not chosen: it runs in Session 0 and does not replace a capture/input process in the
-interactive user session.
+Future unattended architecture approved by the user on 2026-11-28: a Windows service in Session 0 coordinates
+access and agent lifecycle; an agent in the target interactive user session performs capture/input.
+The two communicate through protected local IPC. The agent may run automatically without a visible window
+or per-connection confirmation when unattended access is explicitly enabled for a trusted device.
+The service does not replace the capture/input agent. Implementation remains Phase 6, outside the first
+release; startup/session handling and lock screen support are not resolved by this architecture decision.
 
 ## 7. First-release acceptance
 

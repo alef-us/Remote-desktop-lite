@@ -1,57 +1,76 @@
-using System.Net;
+using System.Buffers.Binary;
 using System.Net.Sockets;
-using System.Text;
+using System.Text.Json;
 
 namespace RemoteDesktop.Transport;
 
-/// <summary>Spike-only signaling: newline-delimited "kind|payload" messages over a local TCP connection.</summary>
+public sealed record SignalMessage(string Kind, string Payload);
+
+/// <summary>Length-prefixed, bounded JSON over TCP. Plaintext: isolated LAN prototype only.</summary>
 public sealed class Signaling : IDisposable
 {
+    private const int MaxMessageBytes = 65536;
     private readonly TcpClient _client;
-    private readonly StreamReader _reader;
-    private readonly StreamWriter _writer;
+    private readonly NetworkStream _stream;
     private readonly object _writeLock = new();
 
-    private Signaling(TcpClient client)
+    public Signaling(TcpClient client)
     {
         _client = client;
-        var stream = client.GetStream();
-        _reader = new StreamReader(stream, Encoding.UTF8);
-        _writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
-    }
-
-    public static async Task<Signaling> AcceptAsync(int port, CancellationToken ct)
-    {
-        var listener = new TcpListener(IPAddress.Loopback, port);
-        listener.Start();
-        try
-        {
-            return new Signaling(await listener.AcceptTcpClientAsync(ct));
-        }
-        finally
-        {
-            listener.Stop();
-        }
+        _client.NoDelay = true;
+        _stream = client.GetStream();
+        _stream.WriteTimeout = 3000;
     }
 
     public static async Task<Signaling> ConnectAsync(string host, int port, CancellationToken ct)
     {
         var client = new TcpClient();
-        await client.ConnectAsync(host, port, ct);
-        return new Signaling(client);
+        try
+        {
+            await client.ConnectAsync(host, port, ct);
+            return new Signaling(client);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
     }
 
     public void Send(string kind, string payload)
     {
-        lock (_writeLock) _writer.WriteLine(kind + "|" + payload.Replace("\r", "").Replace("\n", ""));
+        byte[] body = JsonSerializer.SerializeToUtf8Bytes(new SignalMessage(kind, payload));
+        if (body.Length > MaxMessageBytes) throw new InvalidDataException("Signaling message is too large.");
+        Span<byte> header = stackalloc byte[4];
+        BinaryPrimitives.WriteInt32BigEndian(header, body.Length);
+        lock (_writeLock)
+        {
+            try
+            {
+                _stream.Write(header);
+                _stream.Write(body);
+            }
+            catch (ObjectDisposedException ex) { throw new IOException("Signaling connection closed.", ex); }
+        }
     }
 
-    public async Task<(string Kind, string Payload)?> ReceiveAsync(CancellationToken ct)
+    public async Task<SignalMessage> ReceiveAsync(CancellationToken ct)
     {
-        var line = await _reader.ReadLineAsync(ct);
-        if (line is null) return null;
-        int i = line.IndexOf('|');
-        return i < 0 ? (line, "") : (line[..i], line[(i + 1)..]);
+        try
+        {
+            byte[] header = new byte[4];
+            await _stream.ReadExactlyAsync(header, ct);
+            int length = BinaryPrimitives.ReadInt32BigEndian(header);
+            if (length is <= 0 or > MaxMessageBytes) throw new InvalidDataException("Invalid signaling message size.");
+            byte[] body = new byte[length];
+            await _stream.ReadExactlyAsync(body, ct);
+            var message = JsonSerializer.Deserialize<SignalMessage>(body)
+                ?? throw new InvalidDataException("Missing signaling message.");
+            if (string.IsNullOrEmpty(message.Kind) || message.Payload is null)
+                throw new InvalidDataException("Invalid signaling envelope.");
+            return message;
+        }
+        catch (ObjectDisposedException ex) { throw new IOException("Signaling connection closed.", ex); }
     }
 
     public void Dispose() => _client.Dispose();

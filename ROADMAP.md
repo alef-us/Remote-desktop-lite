@@ -17,9 +17,9 @@ Requirements and open decisions: [specification](SPECIFICATION.md).
 | 7. Operations and improvements | Simplify everyday use | Installation/updates, diagnostics, and measurable quality improvements |
 | Later: Wake-on-LAN | Evaluate separately from remote desktop | Verified wake-up delivery on the target network or a separate utility |
 
-The phases follow their dependency order. Access security, storage of required
-secrets, visible status, and error handling are included in the relevant phase
-rather than deferred until Phase 7.
+The phases follow their dependency order. Visible status, permission enforcement and error handling are
+included in the relevant phase rather than deferred until Phase 7. Phase 3 has an explicit isolated-LAN
+security exception; protected signaling and participant authentication are required before Phase 4 access.
 
 ## Phase 1 — Local Spike: Screen Capture and Input
 
@@ -141,15 +141,48 @@ Deferred by the user on 2026-11-28; Phase 2 remains a working prototype, not ful
 
 ### 3. Attended access over LAN
 
-Add the input channel, session establishment, participant verification, host confirmation, an active-session
-indicator and disconnect. A LAN is not trusted automatically. Verify two PCs, viewer coordinates, network loss
-and revocation of permission.
+Add the input channel, session establishment, host confirmation, an active-session indicator and disconnect.
+User decision (2026-11-28): assume an isolated, trusted LAN for this prototype. Defer TLS signaling and
+persistent device identity, but retain WebRTC encryption and explicit host permission before screen/input.
+Unprotected signaling is vulnerable to interception and substitution; do not expose this prototype to the
+internet or present it as secure unattended access.
+
+Reconnect policy:
+- A detected network interruption immediately stops input and releases held keys/buttons.
+- Retain host-side permission for **5 minutes**, measured from the detected interruption. The same client
+  may resume without another confirmation by proving possession of a session-bound reconnect secret;
+  matching an IP address is insufficient. Failed attempts do not extend the window.
+- Bind the replacement WebRTC connection to the resumed session; restore only the previously approved
+  permissions and monitor. Do not send screen data or accept input before successful resume validation.
+- Expiry, explicit revocation, local disconnect, Windows lock, sign-out or host exit invalidate permission
+  and the reconnect secret immediately. This is temporary session resumption, not unattended authorization.
+
+Keep session authorization separate from UI confirmation, so future trusted-device authorization can use
+the same session lifecycle. Capture/input remain in the interactive agent; a future coordinating service
+must not assume it can capture the desktop from Session 0. No service or permanent pairing is added here.
+
+Verify two PCs, viewer coordinates, network loss, successful same-client resume within the window, rejection
+of an invalid secret, expiry after five minutes, and immediate invalidation on revocation or lock.
+
+Implementation progress:
+- Host/viewer UI, explicit approval before screen/input, ordered DataChannel control and a session-bound
+  in-memory reconnect secret are implemented in `src/RemoteDesktop.Transport`.
+- The host defaults to loopback, port 9477; an explicit `--bind` enables LAN listening. Signaling messages
+  are length-prefixed and bounded; ICE candidates arriving before SDP are buffered with a limit.
+- Local tests cover real VP8/DataChannel exchange, host consent, same-session reconnection after socket loss,
+  explicit disconnect invalidation, input release/mapping, invalid messages and the exact five-minute expiry.
+- **Not accepted yet:** two physical PCs over LAN, real viewer-to-host OS input, manual lock/UAC/DPI checks,
+  firewall/network-loss scenarios and the previously deferred performance/quality measurements.
+  Run instructions and limitations are in [README](README.md).
 
 ### 4. Internet and NAT
 
 Choose hosting and deploy signaling/STUN/TURN (and the web page over HTTPS for a browser client). Test different
 networks, direct and forced-relay paths, available TURN protocols and traffic cost. Run first-release
 acceptance from the specification.
+Before exposing the host or signaling to untrusted networks, remove the Phase 3 LAN exception: protect
+signaling, authenticate participants, and bind their authorization to the negotiated WebRTC session.
+Persistent device pairing remains Phase 5; internet participant authentication cannot wait for it.
 
 ### 5. Device identity and pairing
 
@@ -158,9 +191,12 @@ ownership, replay protection and device revocation. Choose certificate/token for
 
 ### 6. Unattended access
 
-Enable only by explicit owner configuration and only for trusted devices. Decide startup after reboot and
-interaction with user sessions: possibly a service for coordination plus an interactive agent with protected
-IPC; a Session 0 service cannot capture the desktop itself. Lock screen and Secure Desktop support is not implied.
+Enable only by explicit owner configuration and only for trusted devices.
+Architecture approved by the user on 2026-11-28: a Windows service in Session 0 for coordination and agent
+lifecycle, plus an agent in the target interactive user session for capture/input, connected through protected
+local IPC. Interactive describes the Windows session, not a requirement for manual user participation.
+Startup after reboot and handling of user sessions remain to be specified; the service does not itself capture
+the user's desktop from Session 0. Lock screen and Secure Desktop support is not implied.
 
 ### 7. Operations and improvements
 

@@ -5,10 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <UseWindowsForms>true</UseWindowsForms>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\RemoteDesktop.Spike\RemoteDesktop.Spike.csproj" />
+    <ProjectReference Include="..\..\src\RemoteDesktop.Transport\RemoteDesktop.Transport.csproj" />
   </ItemGroup>
 
   <ItemGroup>

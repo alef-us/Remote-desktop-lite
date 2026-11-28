@@ -1,0 +1,166 @@
+using System.Text;
+using System.Text.Json;
+using SIPSorcery.Net;
+using SIPSorceryMedia.Abstractions;
+
+namespace RemoteDesktop.Transport;
+
+/// <summary>A single negotiated connection; fresh instance for each reconnect.</summary>
+public sealed class PeerLink : IDisposable
+{
+    private readonly Signaling _signaling;
+    private readonly SynchronizationContext _ui;
+    private readonly Queue<RTCIceCandidateInit> _pendingIce = new();
+    private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _authorized = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private long _lastPong = Environment.TickCount64;
+    private bool _remoteSet;
+    private bool _disposed;
+    private RTCDataChannel? _channel;
+
+    public RTCPeerConnection Peer { get; } = new(null);
+    public Task Ready => _ready.Task;
+    public Task Authorized => _authorized.Task;
+    public event Action<ControlMessage>? Input;
+    public event Action<string>? Status;
+
+    public PeerLink(Signaling signaling, bool host)
+    {
+        _signaling = signaling;
+        _ui = SynchronizationContext.Current ?? throw new InvalidOperationException("PeerLink needs a UI context.");
+        Peer.addTrack(new MediaStreamTrack(new VideoFormat(VideoCodecsEnum.VP8, VpxCodec.PayloadId),
+            host ? MediaStreamStatusEnum.SendOnly : MediaStreamStatusEnum.RecvOnly));
+        Peer.onicecandidate += candidate =>
+        {
+            if (candidate != null) Post(() => _signaling.Send("ice", candidate.toJSON()));
+        };
+        Peer.onconnectionstatechange += state => Post(() =>
+        {
+            Status?.Invoke($"WebRTC: {state}");
+            if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed or RTCPeerConnectionState.disconnected)
+                Fail(new IOException($"WebRTC connection {state}."));
+        });
+        Peer.ondatachannel += channel => Post(() => Attach(channel));
+    }
+
+    private void Post(Action action) => _ui.Post(_ =>
+    {
+        if (_disposed) return;
+        try { action(); }
+        catch (Exception ex) { Fail(ex); }
+    }, null);
+
+    private void Fail(Exception ex) => _failure.TrySetException(ex);
+
+    private void Attach(RTCDataChannel channel)
+    {
+        if (_channel != null || channel.label != "control") throw new InvalidDataException("Unexpected DataChannel.");
+        _channel = channel;
+        channel.onopen += () => Post(() => _ready.TrySetResult());
+        channel.onclose += () => Post(() => Fail(new IOException("Control channel closed.")));
+        channel.onmessage += (_, _, data) => Post(() =>
+        {
+            if (data.Length > 2048) throw new InvalidDataException("Remote input message is too large.");
+            var message = JsonSerializer.Deserialize<ControlMessage>(data)
+                ?? throw new InvalidDataException("Missing remote input.");
+            if (!message.IsValid) throw new InvalidDataException("Invalid remote input.");
+            Input?.Invoke(message);
+        });
+        if (channel.readyState == RTCDataChannelState.open) _ready.TrySetResult();
+    }
+
+    public void Send(ControlMessage message)
+    {
+        if (!message.IsValid) throw new InvalidDataException("Invalid local input.");
+        if (_channel?.readyState != RTCDataChannelState.open) throw new IOException("Input channel is not open.");
+        _channel.send(JsonSerializer.Serialize(message));
+    }
+
+    public async Task RunAsync(bool host, CancellationToken ct)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (host)
+        {
+            Attach(await Peer.createDataChannel("control", new RTCDataChannelInit { ordered = true }));
+            var offer = Peer.createOffer();
+            await Peer.setLocalDescription(offer);
+            _signaling.Send("offer", offer.toJSON());
+        }
+        var reader = ReadAsync(host, lifetime.Token);
+        var watchdog = WatchAsync(lifetime.Token);
+        try
+        {
+            var ended = await Task.WhenAny(reader, watchdog, _failure.Task);
+            await ended;
+        }
+        finally
+        {
+            lifetime.Cancel();
+            try { await Task.WhenAll(reader, watchdog); }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+        }
+    }
+
+    private async Task ReadAsync(bool host, CancellationToken ct)
+    {
+        while (true)
+        {
+            var message = await _signaling.ReceiveAsync(ct);
+            switch (message.Kind)
+            {
+                case "offer" when !host && !_remoteSet:
+                case "answer" when host && !_remoteSet:
+                    if (!RTCSessionDescriptionInit.TryParse(message.Payload, out var description) ||
+                        description.type != (host ? RTCSdpType.answer : RTCSdpType.offer) ||
+                        Peer.setRemoteDescription(description) != SetDescriptionResultEnum.OK)
+                        throw new InvalidDataException("WebRTC description was rejected.");
+                    _remoteSet = true;
+                    while (_pendingIce.TryDequeue(out var queued)) Peer.addIceCandidate(queued);
+                    if (!host)
+                    {
+                        var answer = Peer.createAnswer();
+                        await Peer.setLocalDescription(answer);
+                        _signaling.Send("answer", answer.toJSON());
+                    }
+                    break;
+                case "ice":
+                    if (!RTCIceCandidateInit.TryParse(message.Payload, out var ice))
+                        throw new InvalidDataException("Invalid ICE candidate.");
+                    if (_remoteSet) Peer.addIceCandidate(ice);
+                    else if (_pendingIce.Count < 64) _pendingIce.Enqueue(ice);
+                    else throw new InvalidDataException("Too many pending ICE candidates.");
+                    break;
+                case "ping": _signaling.Send("pong", ""); break;
+                case "pong": _lastPong = Environment.TickCount64; break;
+                case "active" when !host && _remoteSet && !_authorized.Task.IsCompleted:
+                    _authorized.TrySetResult();
+                    break;
+                case "disconnect": throw new SessionEndedException("Peer explicitly disconnected.");
+                default: throw new InvalidDataException("Unexpected signaling message.");
+            }
+        }
+    }
+
+    private async Task WatchAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            await Task.Delay(1000, ct);
+            if (Environment.TickCount64 - _lastPong > 6000) throw new TimeoutException("Signaling heartbeat lost.");
+            _signaling.Send("ping", "");
+        }
+    }
+
+    public void Disconnect() => _signaling.Send("disconnect", "");
+    public void ConfirmActivation() => _signaling.Send("active", "");
+
+    public void Dispose()
+    {
+        _disposed = true;
+        Peer.Close("session ended");
+        Peer.Dispose();
+    }
+}
+
+public sealed class SessionEndedException(string message) : IOException(message);
