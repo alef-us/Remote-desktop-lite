@@ -1,5 +1,7 @@
 <Solution>
   <Folder Name="/src/">
+    <Project Path="src/RemoteDesktop.Protocol/RemoteDesktop.Protocol.csproj" />
+    <Project Path="src/RemoteDesktop.Signaling/RemoteDesktop.Signaling.csproj" />
     <Project Path="src/RemoteDesktop.Spike/RemoteDesktop.Spike.csproj" />
     <Project Path="src/RemoteDesktop.Transport/RemoteDesktop.Transport.csproj" />
   </Folder>

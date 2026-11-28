@@ -2,13 +2,14 @@ using System.Text;
 using System.Text.Json;
 using SIPSorcery.Net;
 using SIPSorceryMedia.Abstractions;
+using RemoteDesktop.Protocol;
 
 namespace RemoteDesktop.Transport;
 
 /// <summary>A single negotiated connection; fresh instance for each reconnect.</summary>
 public sealed class PeerLink : IDisposable
 {
-    private readonly Signaling _signaling;
+    private readonly ISignaling _signaling;
     private readonly SynchronizationContext _ui;
     private readonly Queue<RTCIceCandidateInit> _pendingIce = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -25,7 +26,7 @@ public sealed class PeerLink : IDisposable
     public event Action<ControlMessage>? Input;
     public event Action<string>? Status;
 
-    public PeerLink(Signaling signaling, bool host)
+    public PeerLink(ISignaling signaling, bool host)
     {
         _signaling = signaling;
         _ui = SynchronizationContext.Current ?? throw new InvalidOperationException("PeerLink needs a UI context.");

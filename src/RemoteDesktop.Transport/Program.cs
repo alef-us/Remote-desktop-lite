@@ -9,6 +9,7 @@ static class Program
         {
             Console.WriteLine("Usage: RemoteDesktop.Transport host [--bind 127.0.0.1] [--port 9477] [--fps 15] [--seconds 0]");
             Console.WriteLine("       RemoteDesktop.Transport viewer [--port 9477] [--address 127.0.0.1]");
+            Console.WriteLine("WSS mode: add --server https://your-server (host reads RDL_OWNER_TOKEN; viewer prompts for invitation).");
             return 2;
         }
 
@@ -19,17 +20,20 @@ static class Program
 
         try
         {
+            Uri? server = Array.IndexOf(args, "--server") < 0 ? null : InternetSignaling.ValidateServer(Arg(args, "--server", ""));
+            if (server != null && (Array.IndexOf(args, "--bind") >= 0 || Array.IndexOf(args, "--address") >= 0))
+                throw new ArgumentException("Do not combine --server with direct LAN --bind/--address.");
             if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
             if (args[0] == "host")
             {
                 int fps = Arg(args, "--fps", 15), seconds = Arg(args, "--seconds", 0);
                 if (fps is < 1 or > 60 || seconds < 0) throw new ArgumentException("FPS must be 1..60; seconds must be nonnegative.");
-                using var host = new HostApp(System.Net.IPAddress.Parse(Arg(args, "--bind", "127.0.0.1")), port, fps, seconds);
+                using var host = new HostApp(System.Net.IPAddress.Parse(Arg(args, "--bind", "127.0.0.1")), port, fps, seconds, server);
                 cts.Token.Register(() => host.BeginInvoke(host.Close));
                 Application.Run(host);
                 return host.ExitCode;
             }
-            using var viewer = new ViewerApp(Arg(args, "--address", "127.0.0.1"), port);
+            using var viewer = new ViewerApp(Arg(args, "--address", "127.0.0.1"), port, server);
             cts.Token.Register(() => viewer.BeginInvoke(viewer.Close));
             Application.Run(viewer);
             return viewer.ExitCode;

@@ -2,6 +2,8 @@ using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Net.WebSockets;
+using RemoteDesktop.Protocol;
 using Microsoft.Win32;
 using RemoteDesktop.Spike.Capture;
 using RemoteDesktop.Spike.Input;
@@ -15,6 +17,9 @@ public sealed class HostApp : Form
 {
     private readonly IPAddress _bind;
     private readonly int _port, _fps;
+    private readonly InternetSignaling? _internet;
+    private RoomTicket? _room;
+    private readonly TextBox _invitation = new() { ReadOnly = true, Width = 650, Visible = false };
     private readonly ComboBox _monitors = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 500 };
     private readonly Label _status = new() { AutoSize = true, MaximumSize = new Size(650, 0) };
     private readonly Button _disconnect = new() { Text = "Revoke / disconnect", AutoSize = true };
@@ -29,15 +34,18 @@ public sealed class HostApp : Form
     private readonly System.Windows.Forms.Timer _expiryTimer = new() { Interval = 1000 };
     public int ExitCode { get; private set; }
 
-    public HostApp(IPAddress bind, int port, int fps, int seconds)
+    public HostApp(IPAddress bind, int port, int fps, int seconds, Uri? server = null)
     {
         _bind = bind; _port = port; _fps = fps;
+        _internet = server is null ? null : new InternetSignaling(server);
         _injector = new InputInjector(new SendInputSink(), _gate, () => SystemInformation.VirtualScreen);
-        Text = "Remote Desktop Lite - attended LAN host";
-        ClientSize = new Size(700, 180);
+        Text = server is null ? "Remote Desktop Lite - attended LAN host" : "Remote Desktop Lite - attended WSS host";
+        ClientSize = new Size(700, 250);
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(12) };
-        layout.Controls.Add(new Label { Text = "Isolated LAN only: signaling is NOT encrypted.", AutoSize = true });
+        layout.Controls.Add(new Label { Text = server is null ? "Isolated LAN only: signaling is NOT encrypted." :
+            "HTTPS/WSS signaling: invitation required; host approval remains mandatory.", AutoSize = true });
         layout.Controls.Add(_monitors); layout.Controls.Add(_disconnect); layout.Controls.Add(_status);
+        layout.Controls.Add(_invitation);
         Controls.Add(layout);
         foreach (var monitor in MonitorInfo.List()) _monitors.Items.Add(monitor);
         _monitors.SelectedIndex = 0;
@@ -95,6 +103,10 @@ public sealed class HostApp : Form
         CloseGate();
         _permission?.Revoke();
         _permission = null;
+        try { _link?.Disconnect(); }
+        catch (IOException ex) { SetStatus("Disconnect notification failed: " + ex.Message); }
+        _room = null;
+        _invitation.Clear();
         _connection?.Cancel();
         _monitors.Enabled = true;
         SetStatus(reason);
@@ -102,20 +114,23 @@ public sealed class HostApp : Form
 
     private async Task ListenAsync()
     {
-        _listener = new TcpListener(_bind, _port);
-        _listener.Start();
-        SetStatus($"Listening on {_bind}:{_port}; approval required.");
+        if (_internet is null)
+        {
+            _listener = new TcpListener(_bind, _port);
+            _listener.Start();
+            SetStatus($"Listening on {_bind}:{_port}; approval required.");
+        }
         while (!_lifetime.IsCancellationRequested)
         {
-            using var socket = await _listener.AcceptTcpClientAsync(_lifetime.Token);
-            using var signaling = new Signaling(socket);
+            var accepted = await AcceptSignalingAsync();
+            using var signaling = accepted.Signal;
             using var connection = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
             _connection = connection;
             SessionPermission? admittedPermission = null;
             try
             {
                 using var helloTimeout = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
-                helloTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+                if (_internet is null) helloTimeout.CancelAfter(TimeSpan.FromSeconds(10));
                 var hello = await signaling.ReceiveAsync(helloTimeout.Token);
                 if (hello.Kind != "hello") throw new InvalidDataException("Expected a session request.");
                 var credentials = JsonSerializer.Deserialize<SessionCredentials>(hello.Payload)
@@ -132,8 +147,8 @@ public sealed class HostApp : Form
                 }
                 else
                 {
-                    SetStatus("Viewer requests access: " + socket.Client.RemoteEndPoint);
-                    if (MessageBox.Show(this, $"Allow this LAN client to VIEW and CONTROL the selected monitor?\n\n{socket.Client.RemoteEndPoint}\n\nIdentity is not verified in this prototype.",
+                    SetStatus("Viewer requests access: " + accepted.Description);
+                    if (MessageBox.Show(this, $"Allow this client to VIEW and CONTROL the selected monitor?\n\n{accepted.Description}\n\n{(_internet is null ? "LAN identity is not verified." : "Invitation verified by the trusted signaling server; not permanent device pairing.")}",
                         "Remote access request", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                     {
                         signaling.Send("denied", "Host declined access.");
@@ -188,7 +203,42 @@ public sealed class HostApp : Form
         }
     }
 
-    private async Task ServeAsync(Signaling signaling, SessionPermission permission, SessionCredentials credentials, CancellationToken ct)
+    private async Task<(ISignaling Signal, string Description)> AcceptSignalingAsync()
+    {
+        if (_internet is null)
+        {
+            var socket = await _listener!.AcceptTcpClientAsync(_lifetime.Token);
+            return (new TcpSignaling(socket), socket.Client.RemoteEndPoint?.ToString() ?? "LAN client");
+        }
+        while (true)
+        {
+            _lifetime.Token.ThrowIfCancellationRequested();
+            try
+            {
+                if (_room is null)
+                {
+                    _room = await _internet.CreateAsync(_lifetime.Token);
+                    _invitation.Visible = true;
+                    _invitation.Text = _room.RoomId + ":" + _room.ViewerToken;
+                    SetStatus($"Invitation ready until {_room.InvitationExpiresAt.LocalDateTime:t}; share privately.");
+                }
+                return (await _internet.ConnectAsync(_room.RoomId, "host", _room.HostToken, _lifetime.Token),
+                    "WSS viewer with session invitation");
+            }
+            catch (RoomExpiredException ex) { Revoke(ex.Message); }
+            catch (SignalingAuthenticationException ex)
+            {
+                throw new InvalidOperationException("Signaling server rejected host credentials.", ex);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or WebSocketException or IOException)
+            {
+                SetStatus("Signaling unavailable; retrying: " + ex.Message);
+            }
+            await Task.Delay(2000, _lifetime.Token);
+        }
+    }
+
+    private async Task ServeAsync(ISignaling signaling, SessionPermission permission, SessionCredentials credentials, CancellationToken ct)
     {
         using var link = new PeerLink(signaling, true);
         _link = link;

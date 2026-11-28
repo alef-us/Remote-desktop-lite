@@ -1,6 +1,8 @@
 using System.Drawing.Imaging;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Net.WebSockets;
+using RemoteDesktop.Protocol;
 using RemoteDesktop.Spike.Input;
 using SIPSorceryMedia.Abstractions;
 using SIPSorceryMedia.Encoders;
@@ -11,6 +13,8 @@ public sealed class ViewerApp : Form
 {
     private readonly string _address;
     private readonly int _port;
+    private readonly InternetSignaling? _internet;
+    private string? _roomId, _viewerToken;
     private readonly Label _status = new() { Dock = DockStyle.Top, Height = 36 };
     private readonly Button _disconnect = new() { Text = "Disconnect", Dock = DockStyle.Top };
     private readonly RemotePictureBox _picture = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Black };
@@ -20,15 +24,16 @@ public sealed class ViewerApp : Form
     private readonly System.Windows.Forms.Timer _paintTimer = new() { Interval = 33 };
     private SessionCredentials? _credentials;
     private PeerLink? _link;
-    private Signaling? _signaling;
+    private ISignaling? _signaling;
     private bool _stopping, _finished;
     private long? _lostAt;
     public int ExitCode { get; private set; }
 
-    public ViewerApp(string address, int port)
+    public ViewerApp(string address, int port, Uri? server = null)
     {
         _address = address; _port = port;
-        Text = "Remote Desktop Lite - attended LAN viewer";
+        _internet = server is null ? null : new InternetSignaling(server);
+        Text = server is null ? "Remote Desktop Lite - attended LAN viewer" : "Remote Desktop Lite - attended WSS viewer";
         ClientSize = new Size(1000, 650);
         Controls.Add(_picture); Controls.Add(_disconnect); Controls.Add(_status);
         KeyPreview = true;
@@ -73,7 +78,11 @@ public sealed class ViewerApp : Form
         Shown += async (_, _) =>
         {
             _paintTimer.Start();
-            try { await ConnectLoopAsync(); }
+            try
+            {
+                if (_internet != null && !ReadInvitation()) { SetStatus("Connection cancelled."); return; }
+                await ConnectLoopAsync();
+            }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
             catch (Exception ex) { ExitCode = 1; SetStatus("Viewer stopped: " + ex.Message); }
             finally
@@ -97,6 +106,24 @@ public sealed class ViewerApp : Form
 
     private void SetStatus(string text) { _status.Text = text; Console.WriteLine(text); }
 
+    private bool ReadInvitation()
+    {
+        using var dialog = new Form { Text = "Private session invitation", ClientSize = new Size(650, 130),
+            StartPosition = FormStartPosition.CenterParent };
+        var input = new TextBox { Left = 12, Top = 40, Width = 620, UseSystemPasswordChar = true };
+        var ok = new Button { Text = "Connect", Left = 12, Top = 80, DialogResult = DialogResult.OK };
+        dialog.Controls.Add(new Label { Text = "Paste the room-id:secret invitation from the host (valid for 15 minutes).",
+            Left = 12, Top = 12, AutoSize = true });
+        dialog.Controls.Add(input); dialog.Controls.Add(ok);
+        dialog.AcceptButton = ok;
+        if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+        string[] parts = input.Text.Trim().Split(':');
+        if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "N", out _) || !SignalingProtocol.ValidToken(parts[1]))
+            throw new ArgumentException("Invalid session invitation.");
+        _roomId = parts[0]; _viewerToken = parts[1];
+        return true;
+    }
+
     private async Task ConnectLoopAsync()
     {
         while (!_lifetime.IsCancellationRequested)
@@ -106,7 +133,9 @@ public sealed class ViewerApp : Form
                 SetStatus(_credentials is null ? "Connecting; waiting for host approval." : "Attempting session resume.");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(10));
-                using var signaling = await Signaling.ConnectAsync(_address, _port, timeout.Token);
+                using ISignaling signaling = _internet is null
+                    ? await TcpSignaling.ConnectAsync(_address, _port, timeout.Token)
+                    : await _internet.ConnectAsync(_roomId!, "viewer", _viewerToken!, timeout.Token);
                 _signaling = signaling;
                 signaling.Send("hello", JsonSerializer.Serialize(_credentials ?? new SessionCredentials("", "")));
                 var response = await signaling.ReceiveAsync(_lifetime.Token);
@@ -124,7 +153,12 @@ public sealed class ViewerApp : Form
                 await RunPeerAsync(signaling);
             }
             catch (SessionEndedException ex) { _credentials = null; SetStatus(ex.Message); return; }
-            catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or OperationCanceledException)
+            catch (RoomExpiredException ex) { _credentials = null; SetStatus(ex.Message); return; }
+            catch (SignalingAuthenticationException)
+            {
+                _credentials = null; SetStatus("Invitation was rejected by the signaling server."); ExitCode = 1; return;
+            }
+            catch (Exception ex) when (ex is IOException or SocketException or TimeoutException or OperationCanceledException or WebSocketException)
             {
                 if (_lifetime.IsCancellationRequested) return;
                 ClearImage();
@@ -143,7 +177,7 @@ public sealed class ViewerApp : Form
         }
     }
 
-    private async Task RunPeerAsync(Signaling signaling)
+    private async Task RunPeerAsync(ISignaling signaling)
     {
         using var link = new PeerLink(signaling, false);
         using var decoder = new VpxVideoEncoder();

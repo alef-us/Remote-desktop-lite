@@ -38,6 +38,13 @@ ScaffoldingReadMe.txt
 
 # dotenv environment variables file
 .env
+.env.*
+
+# Local TLS/private-key material
+*.pfx
+*.p12
+*.pem
+*.key
 
 # Others
 ~$*

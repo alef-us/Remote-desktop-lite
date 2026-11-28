@@ -184,6 +184,71 @@ Before exposing the host or signaling to untrusted networks, remove the Phase 3 
 signaling, authenticate participants, and bind their authorization to the negotiated WebRTC session.
 Persistent device pairing remains Phase 5; internet participant authentication cannot wait for it.
 
+#### Phase 4 planning (2026-11-28)
+
+Agreed: no VPS/domain is available yet; compare hosting before selecting a provider. For the first attended
+internet release, use a temporary secret invitation plus host confirmation, with trusted HTTPS/WSS signaling.
+The signaling service is trusted with connection metadata; independent device-key verification remains Phase 5.
+An invitation alone must never authorize capture/input.
+
+Implementation order:
+1. Introduce outbound HTTPS/WSS signaling for both native clients, retaining direct LAN mode explicitly.
+   Keep host consent and the five-minute resume policy independent of how signaling messages are transported.
+2. Add authenticated, bounded session routing: separate host and viewer credentials, expiring invitations,
+   limited sessions/message sizes/request rates, and no credential or SDP logging. Bind approval to the
+   connection negotiated through the authenticated signaling channel.
+3. Configure ICE/STUN/TURN without tying clients to one provider. Keep relay credentials outside source code;
+   provision short-lived TURN credentials through the authenticated service.
+4. Verify supported TURN transports in the actual SIPSorcery version, not just in the provider documentation.
+   Exercise direct and forced-relay modes, then deploy HTTPS/WSS and TURN after choosing hosting.
+5. Accept Phase 4 only after two PCs behind different NATs connect without port forwarding; verify denial,
+   network loss/resume/revocation, direct/relay paths and the first-release requirements. Local tests cannot
+   establish internet/NAT acceptance or replace the outstanding Phase 3 two-PC checks.
+
+#### Hosting comparison
+
+Public prices checked on 2026-11-28; estimates, not a selected plan or a purchase. Domain, tax, backups and
+extra traffic are not included. Server sizing and region must be confirmed before ordering.
+
+| Option | Indicative recurring cost | Trade-off |
+|---|---|---|
+| Hetzner Cloud + self-hosted signaling/coturn | Shared plans advertised from EUR 5.49/month excluding VAT; primary IPv4 billed separately; traffic allowance depends on plan/region | One provider and control over TURN; maintain Linux, TLS and relay limits; cheapest advertised plan availability is not guaranteed |
+| DigitalOcean + self-hosted signaling/coturn | USD 6/month for 1 GiB RAM, 1 vCPU, 1,000 GiB outbound transfer; USD 0.01/GiB excess | Straightforward baseline; actual memory sufficiency needs testing; 2 GiB plan is USD 12/month |
+| Small signaling VPS + Cloudflare Realtime TURN | VPS cost plus TURN: first 1,000 GB/month free (shared with SFU), then USD 0.05/GB billed egress | Less TURN maintenance and a global relay network; adds provider/API dependency; client compatibility still needs verification |
+
+TURN is not application signaling: a managed TURN service does not remove the need for session routing,
+authentication and host approval. No SFU/media-processing service is required for the current one-to-one design.
+Example only: 1 Mbit/s for one hour is about 0.45 GB of payload; 5 Mbit/s is about 2.25 GB/hour.
+Actual relay billing depends on the path, protocol overhead and provider accounting; the app's bitrate and
+relay share have not been measured. Direct sessions do not carry video through TURN, but fixed VPS costs remain.
+
+Recommendation for a first self-hosted deployment: one small VPS with signaling and coturn, if maintaining
+Linux is acceptable. A signaling VPS plus managed TURN is a reasonable alternative when avoiding TURN
+operations matters more. Provider selection remains open. The user approved implementing shared components
+locally first, with a 15-minute initial invitation and the existing five-minute resume policy.
+
+Sources: [Hetzner pricing](https://www.hetzner.com/cloud/),
+[Hetzner billing and primary IPs](https://docs.hetzner.com/cloud/billing/faq/),
+[DigitalOcean plans](https://www.digitalocean.com/pricing/droplets),
+[DigitalOcean bandwidth](https://docs.digitalocean.com/platform/billing/bandwidth/),
+[Cloudflare TURN pricing](https://developers.cloudflare.com/realtime/turn/faq/).
+
+#### Common foundation implementation
+
+- Added a platform-neutral protocol project and an ASP.NET Core HTTPS/WSS broker. Both native clients have
+  an explicit outbound `--server` mode; direct LAN mode remains separate and never serves as a WSS fallback.
+- Room creation requires a server-owner credential from the environment. Each room has separate host/viewer
+  credentials, a 15-minute initial invitation, role-restricted routing and bounded resource/message rates.
+- Host approval, DataChannel input, revocation and five-minute resumption are preserved across the signaling
+  abstraction. Persistent device pairing and unattended authorization are not added.
+- Local validation: **40 passing tests**, including the Phase 3 regressions, real authenticated WSS/WebRTC
+  exchange, role/room isolation, TLS trust rejection and exact expiry/admission limits.
+- **Pending:** manual native-UI WSS smoke testing with trusted development TLS, outstanding Phase 3 two-PC
+  acceptance, ICE/STUN/TURN configuration and credentials, actual supported TURN transports/forced relay,
+  hosting/deployment and two different NAT networks. Phase 4 is not accepted as an internet release.
+- No provider has been selected or purchased, no server has been deployed, and no development trust-store
+  change was performed by the assistant. Local run instructions are in [README](README.md).
+
 ### 5. Device identity and pairing
 
 Define the trust model and protocol, protected key storage, pairing confirmation, proof of private-key

@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Security.Cryptography;
+using RemoteDesktop.Protocol;
 
 namespace RemoteDesktop.Transport;
 
@@ -14,7 +15,7 @@ public sealed class SessionPermission
     private long _disconnectedAt;
     private bool _revoked;
 
-    public static readonly TimeSpan ResumeWindow = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan ResumeWindow = SignalingProtocol.ResumeLifetime;
     public string SessionId { get; } = Guid.NewGuid().ToString("N");
     public Rectangle MonitorBounds { get; }
     public bool Active { get; private set; }

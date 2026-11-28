@@ -11,6 +11,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\RemoteDesktop.Spike\RemoteDesktop.Spike.csproj" />
     <ProjectReference Include="..\..\src\RemoteDesktop.Transport\RemoteDesktop.Transport.csproj" />
+    <ProjectReference Include="..\..\src\RemoteDesktop.Signaling\RemoteDesktop.Signaling.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -22,6 +23,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
 </Project>

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Forms;
 using RemoteDesktop.Transport;
+using RemoteDesktop.Protocol;
 using SIPSorceryMedia.Abstractions;
 using SIPSorceryMedia.Encoders;
 
@@ -22,8 +23,8 @@ public sealed class TransportIntegrationTests
             using var client = new TcpClient();
             await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
             using var serverSocket = await listener.AcceptTcpClientAsync(timeout.Token);
-            using var server = new Signaling(serverSocket);
-            using var signaling = new Signaling(client);
+            using var server = new TcpSignaling(serverSocket);
+            using var signaling = new TcpSignaling(client);
             const string sdp = "v=0\r\nm=video|unchanged\r\n";
             signaling.Send("offer", sdp);
             Assert.Equal(new SignalMessage("offer", sdp), await server.ReceiveAsync(timeout.Token));
@@ -45,8 +46,8 @@ public sealed class TransportIntegrationTests
             using var client = new TcpClient();
             await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, timeout.Token);
             using var serverSocket = await listener.AcceptTcpClientAsync(timeout.Token);
-            using var hostSignal = new Signaling(serverSocket);
-            using var viewerSignal = new Signaling(client);
+            using var hostSignal = new TcpSignaling(serverSocket);
+            using var viewerSignal = new TcpSignaling(client);
             using var host = new PeerLink(hostSignal, true);
             using var viewer = new PeerLink(viewerSignal, false);
             using var encoder = new VpxVideoEncoder();
@@ -121,7 +122,7 @@ public sealed class TransportIntegrationTests
         try
         {
             SessionCredentials credentials;
-            using (var signal = await Signaling.ConnectAsync("127.0.0.1", port, timeout.Token))
+            using (var signal = await TcpSignaling.ConnectAsync("127.0.0.1", port, timeout.Token))
             {
                 signal.Send("hello", JsonSerializer.Serialize(new SessionCredentials("", "")));
                 var response = signal.ReceiveAsync(timeout.Token);
@@ -147,7 +148,7 @@ public sealed class TransportIntegrationTests
                     catch (Exception ex) when (ex is IOException or OperationCanceledException) { }
                 }
             }
-            using (var resumed = await Signaling.ConnectAsync("127.0.0.1", port, timeout.Token))
+            using (var resumed = await TcpSignaling.ConnectAsync("127.0.0.1", port, timeout.Token))
             {
                 resumed.Send("hello", JsonSerializer.Serialize(credentials));
                 var grant = await resumed.ReceiveAsync(timeout.Token);
@@ -169,7 +170,7 @@ public sealed class TransportIntegrationTests
                     catch (Exception ex) when (ex is IOException or OperationCanceledException) { }
                 }
             }
-            using var rejected = await Signaling.ConnectAsync("127.0.0.1", port, timeout.Token);
+            using var rejected = await TcpSignaling.ConnectAsync("127.0.0.1", port, timeout.Token);
             rejected.Send("hello", JsonSerializer.Serialize(credentials));
             Assert.Equal("denied", (await rejected.ReceiveAsync(timeout.Token)).Kind);
         }
@@ -194,7 +195,7 @@ public sealed class TransportIntegrationTests
         try
         {
             using var socket = await listener.AcceptTcpClientAsync(timeout.Token);
-            using var signal = new Signaling(socket);
+            using var signal = new TcpSignaling(socket);
             Assert.Equal("hello", (await signal.ReceiveAsync(timeout.Token)).Kind);
             var permission = new SessionPermission(new System.Drawing.Rectangle(0, 0, 64, 48));
             signal.Send("grant", JsonSerializer.Serialize(permission.Grant));
@@ -239,7 +240,7 @@ public sealed class TransportIntegrationTests
     [DllImport("user32.dll")]
     private static extern nint SendMessage(nint window, uint message, nint wParam, nint lParam);
 
-    private static Task OnUiThread(Func<Task> test)
+    internal static Task OnUiThread(Func<Task> test)
     {
         var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>

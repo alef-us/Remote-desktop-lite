@@ -1,7 +1,8 @@
 # Remote Desktop Lite — Specification
 
-Status: working draft for agreement; Phase 1 is conditionally accepted and Phase 3 has a locally tested
-attended prototype. Two-PC LAN acceptance and deferred validation are still pending.
+Status: working draft for agreement; Phase 1 is conditionally accepted, Phase 3 has a locally tested
+attended prototype, and Phase 4 has an HTTPS/WSS foundation. Two-PC LAN/NAT acceptance and deferred
+validation are still pending.
 Plan: [roadmap](ROADMAP.md).
 
 Explicit user decisions take precedence. Assistant suggestions are not chosen stack or approved requirements.
@@ -83,6 +84,13 @@ direct path is impossible).
 
 Candidates: C#/.NET for the host, Windows Graphics Capture, SendInput, WebRTC, ASP.NET Core for signaling,
 coturn for TURN. The Phase 2 spike uses SIPSorcery, software VP8 and a native .NET viewer.
+The Phase 4 common foundation uses an ASP.NET Core HTTPS/WSS broker with outbound host/viewer connections.
+Room creation requires a private server-owner bearer credential; separate host/viewer credentials admit
+participants to a room, not to desktop access. An initial invitation expires after 15 minutes. Host
+confirmation and the five-minute network-loss resume policy remain mandatory. The signaling service is
+trusted with connection metadata; independent device-key verification remains Phase 5. Direct plaintext
+LAN mode is explicit and must never be an automatic fallback from secured signaling.
+Hosting provider and STUN/TURN integration are not yet selected/implemented.
 Hardware H.264 is an optional future acceleration candidate, not a current requirement; its availability
 and benefit on the target host remain unverified. See the decision and deferred validation in the roadmap.
 The spike stack is not yet a validated release architecture.
@@ -102,7 +110,7 @@ The home computer does not host the public page.
 | UI and supported Windows/.NET versions | Before extending the local spike |
 | WebRTC library, codec, frame path to encoder | SIPSorcery/software VP8 for the spike; release suitability and optional hardware H.264 remain to be validated |
 | VPS or managed services; cost, region, relay traffic limits | Before internet tests |
-| First-release authentication, pairing, server trust model | Before first network control |
+| First-release authentication, pairing, server trust model | Temporary invitation and trusted HTTPS/WSS signaling agreed; independent device-key pairing remains Phase 5 |
 | Key storage and unattended-access protocol | Before trusted devices |
 | FPS, latency, CPU/GPU, memory targets | After spike measurements, before release acceptance |
 | Behaviour on network loss, lock, user-session change | Before release acceptance |

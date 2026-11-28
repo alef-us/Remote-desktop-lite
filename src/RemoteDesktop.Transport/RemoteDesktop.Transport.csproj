@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\RemoteDesktop.Spike\RemoteDesktop.Spike.csproj" />
+    <ProjectReference Include="..\RemoteDesktop.Protocol\RemoteDesktop.Protocol.csproj" />
   </ItemGroup>
 
 </Project>

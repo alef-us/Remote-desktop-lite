@@ -113,3 +113,81 @@ Integration tests need an interactive Windows desktop. They use local WebRTC pee
 an automatically approved dialog belonging to the test process, and a real host reconnect lifecycle.
 Remote-input unit tests use a fake OS sink; no test injects keys or mouse clicks into the desktop.
 Tests do not establish two-PC LAN acceptance, visual quality or latency.
+
+## Phase 4 - provider-neutral HTTPS/WSS foundation
+
+The [signaling server](src/RemoteDesktop.Signaling) routes authenticated native clients over HTTPS/WSS.
+Both host and viewer make outbound connections; the home host does not open a TCP signaling port in this mode.
+The [shared protocol](src/RemoteDesktop.Protocol) targets plain .NET 10, so the server is not tied to WinForms
+or Windows capture libraries. Hosting and TURN provider selection remain open.
+
+**This is not yet internet/NAT acceptance.** ICE/STUN/TURN configuration, short-lived relay credentials,
+forced-relay tests and deployment are still pending. Local peers can connect directly, but that says nothing
+about two different NATs. Do not expose this development setup publicly as a completed remote-access service.
+
+### Local setup
+
+1. Build the solution:
+
+   ```powershell
+   dotnet build RemoteDesktopLite.slnx
+   ```
+
+2. Prepare a trusted localhost development certificate:
+
+   ```powershell
+   dotnet dev-certs https --trust
+   ```
+
+   This command changes the local development certificate trust store; run it yourself after reviewing the
+   prompt. Production requires a valid certificate for the real server hostname. Clients do not bypass
+   certificate checks or fall back to plaintext.
+
+3. In PowerShell, generate an owner credential and start the server in a child process that inherits it:
+
+   ```powershell
+   $env:RDL_OWNER_TOKEN = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+   Start-Process dotnet -ArgumentList @('run', '--project', 'src\RemoteDesktop.Signaling', '--no-launch-profile')
+   ```
+
+   The server defaults to `https://localhost:7443`; `/health` reports readiness. Keep the generated credential
+   private. Do not paste it into chat, commit it, or include it in a command-line argument.
+   This is a server-owner bearer credential, not a future device private key.
+
+4. In the original PowerShell session (with the same inherited owner credential), run:
+
+   ```powershell
+   dotnet run --project src\RemoteDesktop.Transport --no-build -- host --server https://localhost:7443
+   ```
+
+5. In another terminal, start the viewer (it does not need the owner credential):
+
+   ```powershell
+   dotnet run --project src\RemoteDesktop.Transport --no-build -- viewer --server https://localhost:7443
+   ```
+
+   Copy the `room-id:secret` invitation from the host's read-only field into the viewer's private invitation
+   dialog. Share it only with the intended participant through a separate trusted channel. The first
+   connection must occur within 15 minutes. The host still approves viewing and control explicitly.
+   Device-key pairing is not implemented; the signaling server is trusted with session metadata.
+
+After activation, network loss retains the session for up to five minutes using the same invitation credentials
+and host-side reconnect secret. Failed attempts do not extend this window. Explicit disconnect/revocation,
+host exit or Windows session loss require a new invitation/approval; restarting the signaling server loses
+its memory-only rooms and also requires a new invitation. The host prepares a fresh invitation when a room
+is reported expired or revoked. Direct LAN mode is still available only when `--server` is omitted; it is not
+an automatic fallback if WSS fails.
+
+### Server limits and validation
+
+- Separate, random 256-bit host/viewer credentials; server stores their hashes.
+- At most 100 rooms; at most one host and one viewer connection per room.
+- HTTP/WebSocket admission: 120 requests/minute across the single service instance (a simple global limit).
+- Signaling: 64 KiB per JSON message, 100 messages/second per connection; role-restricted message types.
+- Room/invitation secrets, owner tokens and SDP are not written to application logs.
+
+The test suite covers HTTP rejection, TLS trust failure, authenticated WSS/WebRTC exchange, room isolation,
+role/duplicate-connection rejection, invitation/resume expiry, revocation and exact admission limits.
+TLS fixtures pin only their own generated certificate; no test installs a trusted root or turns off
+certificate validation in production clients. Manual native-UI WSS smoke testing with the trusted development
+certificate and the outstanding two-PC LAN/NAT checks remain acceptance work.
