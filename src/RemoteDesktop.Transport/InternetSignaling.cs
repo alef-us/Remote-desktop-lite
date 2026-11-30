@@ -56,6 +56,24 @@ public sealed class InternetSignaling(Uri server)
             throw new InvalidDataException("Invalid trusted-device route.");
         return route;
     }
+    public async Task<IceConfiguration> GetIceAsync(string roomId, string role, string token, CancellationToken ct)
+    {
+        if (!Guid.TryParseExact(roomId, "N", out _) || !SignalingProtocol.ValidToken(token) || role is not ("host" or "viewer"))
+            throw new ArgumentException("Invalid room credentials for ICE configuration.");
+        using var client = new HttpClient { BaseAddress = _server, Timeout = TimeSpan.FromSeconds(10) };
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"api/rooms/{roomId}/{role}/ice");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (response.StatusCode == HttpStatusCode.Gone) throw new RoomExpiredException();
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidDataException($"ICE configuration rejected: HTTP {(int)response.StatusCode}. No direct fallback.");
+        await response.Content.LoadIntoBufferAsync(SignalingProtocol.MaxMessageBytes, ct);
+        var ice = await response.Content.ReadFromJsonAsync<IceConfiguration>(ct)
+            ?? throw new InvalidDataException("Server returned no ICE configuration.");
+        ice.Validate(DateTimeOffset.UtcNow);
+        return ice;
+    }
+
     public async Task<ISignaling> ConnectAsync(string roomId, string role, string token, CancellationToken ct)
     {
         if (!Guid.TryParseExact(roomId, "N", out _) || !SignalingProtocol.ValidToken(token) || role is not ("host" or "viewer"))

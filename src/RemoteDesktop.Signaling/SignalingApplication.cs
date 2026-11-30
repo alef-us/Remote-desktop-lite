@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using RemoteDesktop.Protocol;
 
 namespace RemoteDesktop.Signaling;
@@ -16,9 +17,10 @@ public static class SignalingApplication
         if (!SignalingProtocol.ValidToken(ownerToken))
             throw new InvalidOperationException("RDL_OWNER_TOKEN must be a random 64-character hexadecimal secret.");
         byte[] ownerHash = SignalingProtocol.TokenHash(ownerToken!);
-        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<RoomStore>();
         builder.Services.AddSingleton<DeviceRoutes>();
+        builder.Services.AddSingleton<IceCredentials>();
         builder.Services.AddHostedService(services => services.GetRequiredService<RoomStore>());
         builder.Services.AddRateLimiter(options =>
         {
@@ -31,6 +33,7 @@ public static class SignalingApplication
             });
         });
         var app = builder.Build();
+        _ = app.Services.GetRequiredService<IceCredentials>();
         app.Use(async (context, next) =>
         {
             var size = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
@@ -83,6 +86,14 @@ public static class SignalingApplication
                 return route == null ? Results.StatusCode(403) : Results.Ok(route);
             }
             catch (DeviceAuthenticationException) { return Results.StatusCode(403); }
+        }).RequireRateLimiting("signaling");
+        app.MapGet("/api/rooms/{id}/{role}/ice", (string id, string role, HttpContext context,
+            RoomStore store, IceCredentials ice) =>
+        {
+            var room = store.Find(id);
+            if (room is null) return Results.StatusCode(410);
+            if (!room.Authenticate(role, Bearer(context))) return Results.Unauthorized();
+            return Results.Ok(ice.Issue(id, role));
         }).RequireRateLimiting("signaling");
         app.Map("/api/rooms/{id}/{role}", RouteAsync).RequireRateLimiting("signaling");
         return app;

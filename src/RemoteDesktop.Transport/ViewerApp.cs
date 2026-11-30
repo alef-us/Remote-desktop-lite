@@ -15,6 +15,8 @@ public sealed class ViewerApp : Form
     private readonly int _port;
     private readonly InternetSignaling? _internet;
     private readonly string? _identityDirectory;
+    private readonly bool _relayOnly;
+    private readonly Label _iceStatus = new() { Dock = DockStyle.Top, Height = 36 };
     private DeviceIdentity? _identity;
     private bool _pairRequested;
     private bool _automaticRequested;
@@ -22,7 +24,7 @@ public sealed class ViewerApp : Form
     private readonly TextBox _identityDisplay = new() { ReadOnly = true, Dock = DockStyle.Top };
     private readonly Button _trusted = new() { Text = "Trusted devices", Dock = DockStyle.Top, Enabled = false };
     private string? _roomId, _viewerToken;
-    private readonly Label _status = new() { Dock = DockStyle.Top, Height = 36 };
+    private readonly Label _status = new() { Name = "ConnectionStatus", Dock = DockStyle.Top, Height = 36 };
     private readonly Button _disconnect = new() { Text = "Disconnect", Dock = DockStyle.Top };
     private readonly RemotePictureBox _picture = new() { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Black };
     private readonly CancellationTokenSource _lifetime = new();
@@ -36,14 +38,15 @@ public sealed class ViewerApp : Form
     private long? _lostAt;
     public int ExitCode { get; private set; }
 
-    public ViewerApp(string address, int port, Uri? server = null, string? identityDirectory = null)
+    public ViewerApp(string address, int port, Uri? server = null, string? identityDirectory = null, bool relayOnly = false)
     {
         _address = address; _port = port;
         _internet = server is null ? null : new InternetSignaling(server);
         _identityDirectory = identityDirectory;
+        _relayOnly = relayOnly;
         Text = server is null ? "Remote Desktop Lite - attended LAN viewer" : "Remote Desktop Lite - attended WSS viewer";
         ClientSize = new Size(1000, 650);
-        Controls.Add(_picture); Controls.Add(_disconnect); Controls.Add(_status);
+        Controls.Add(_picture); Controls.Add(_disconnect); Controls.Add(_iceStatus); Controls.Add(_status);
         if (_internet != null)
         {
             Controls.Add(_identityDisplay); Controls.Add(_trusted);
@@ -232,13 +235,18 @@ public sealed class ViewerApp : Form
                 }
                 await Task.Delay(2000, _lifetime.Token);
             }
-            finally { _signaling = null; }
+            finally { _signaling = null; _iceStatus.Text = "ICE: no active connection."; }
         }
     }
 
     private async Task RunPeerAsync(ISignaling signaling, ConnectionAuthentication? authentication, string grant)
     {
-        using var link = new PeerLink(signaling, false, authentication, grant);
+        var ice = _internet is null ? new IceConfiguration([]) :
+            await _internet.GetIceAsync(_roomId!, "viewer", _viewerToken!, _lifetime.Token);
+        _iceStatus.Text = ice.Servers.Length == 0 ? "ICE: host candidates only; no STUN/TURN configured." :
+            "ICE: gathering candidates; policy=" + (_relayOnly ? "relay only" : "direct or relay") + ".";
+        using var link = new PeerLink(signaling, false, authentication, grant, ice, _relayOnly);
+        link.PathChanged += path => { _iceStatus.Text = path.ToString(); Console.WriteLine(_iceStatus.Text); };
         using var decoder = new VpxVideoEncoder();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var decodeLock = new object();

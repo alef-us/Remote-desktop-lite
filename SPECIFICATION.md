@@ -131,7 +131,15 @@ participants to a room, not to desktop access. An initial invitation expires aft
 confirmation and the five-minute network-loss resume policy remain mandatory. The signaling service is
 trusted with connection metadata; Phase 5 adds independent pairing and endpoint key verification. Direct plaintext
 LAN mode is explicit and must never be an automatic fallback from secured signaling.
-Hosting provider and STUN/TURN integration are not yet selected/implemented.
+Hosting remains unselected. Provider-neutral STUN/UDP and TURN UDP/TCP configuration, room-role authenticated
+one-hour coturn REST credentials and native relay-only mode have a local implementation. The TURN shared
+secret remains server-side; temporary relay credentials are separate from desktop permission and cannot
+be instantly revoked. Both clients fetch fresh credentials on every peer connection; provisioned connections
+restart 30 seconds before expiry through the existing authenticated resume flow, with a brief interruption.
+Safe diagnostics report nominated candidate types and local TURN transport, not endpoints/SDP/credentials.
+TURN TLS is explicitly disabled because SIPSorcery 10.0.17 does not validate its server certificate.
+Local UDP/TCP relay tests are not deployed coturn interoperability or different-NAT acceptance; those,
+public STUN, long-running rotation and restrictive-network testing remain pending. See [README](README.md).
 Hardware H.264 is an optional future acceleration candidate, not a current requirement; its availability
 and benefit on the target host remain unverified. See the decision and deferred validation in the roadmap.
 The spike stack is not yet a validated release architecture.

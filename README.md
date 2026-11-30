@@ -121,9 +121,10 @@ Both host and viewer make outbound connections; the home host does not open a TC
 The [shared protocol](src/RemoteDesktop.Protocol) targets plain .NET 10, so the server is not tied to WinForms
 or Windows capture libraries. Hosting and TURN provider selection remain open.
 
-**This is not yet internet/NAT acceptance.** ICE/STUN/TURN configuration, short-lived relay credentials,
-forced-relay tests and deployment are still pending. Local peers can connect directly, but that says nothing
-about two different NATs. Do not expose this development setup publicly as a completed remote-access service.
+**This is not yet internet/NAT acceptance.** Provider-neutral ICE configuration, temporary coturn-compatible
+credentials and local forced-relay tests are implemented. Production coturn interoperability, deployment and
+two different NATs remain unverified. Do not expose this development setup publicly as a completed
+remote-access service.
 
 ### Local setup
 
@@ -194,6 +195,155 @@ role/duplicate-connection rejection, invitation/resume expiry, revocation and ex
 TLS fixtures pin only their own generated certificate; no test installs a trusted root or turns off
 certificate validation in production clients. Manual native-UI WSS smoke testing with the trusted development
 certificate and the outstanding two-PC LAN/NAT checks remain acceptance work.
+
+### ICE and temporary TURN credentials
+
+Configure these variables **only in the signaling server's environment**, then restart that server:
+
+| Variable | Value |
+|---|---|
+| `RDL_STUN_URLS` | Optional semicolon-separated `stun:host[:port]` URLs (UDP) |
+| `RDL_TURN_URLS` | Optional semicolon-separated `turn:host[:port]?transport=udp` or `...?transport=tcp` URLs; omitted transport means UDP |
+| `RDL_TURN_SECRET` | Required with TURN: a random 64-character hexadecimal secret, exactly matching coturn's `static-auth-secret` |
+
+At most eight URLs in total are allowed. Invalid/duplicate URLs, credentials embedded in URLs, incomplete
+TURN configuration and unsupported transports fail explicitly. With neither STUN nor TURN configured,
+local host candidates still work for development; the application initially reports that no STUN/TURN is
+configured. This is not a NAT traversal guarantee. Relay-only mode rejects that configuration.
+
+Example addresses (replace them with your deployed relay; do not use these example hosts):
+
+```powershell
+$env:RDL_STUN_URLS = 'stun:relay.example.net:3478'
+$env:RDL_TURN_URLS = 'turn:relay.example.net:3478?transport=udp;turn:relay.example.net:3478?transport=tcp'
+```
+
+Generate the shared secret privately using the same random generator as the owner token. Provision it
+securely to the broker and coturn, never to client installations or source control. The HMAC key is the
+literal hexadecimal text, not its hex-decoded bytes. Do not print it into logs or paste it into chat.
+If starting the broker with `Start-Process` from a shared local setup terminal, remove
+`Env:\RDL_TURN_SECRET` from that terminal after the broker inherits it and **before** starting either client.
+Client applications do not read this secret; they retrieve temporary credentials over validated HTTPS.
+
+The room-role authenticated `GET /api/rooms/{id}/{role}/ice` endpoint returns ICE configuration with
+`Cache-Control: no-store`; credentials are never placed in URLs. Host and viewer use their own admission
+tokens, not the owner token. Expired/revoked rooms and wrong-room/wrong-role tokens cannot mint credentials.
+The existing global 120 requests/minute limit also covers this endpoint.
+
+TURN uses coturn REST authentication: username
+`unix-expiry:room-id:role:random-id`, password `base64(HMAC-SHA1(shared-secret, username))`.
+HMAC-SHA1 is required by this compatibility protocol, not used for device signatures. Credentials last one
+hour and are fetched afresh for every peer connection. Both clocks must be synchronized. Thirty seconds
+before expiry, a connection with provisioned TURN credentials is deliberately interrupted and the existing
+authenticated five-minute resume flow obtains fresh credentials; a brief image/input interruption is
+expected, even if the selected path was direct. Permission is not extended by credential issuance, and a
+failed refresh never falls back to empty ICE settings.
+
+Temporary TURN credentials authorize relay use, **not desktop access**, and are not instantly revocable.
+Forgetting a device/disconnecting prevents new issuance once the broker revokes the room, but an already
+issued credential can still create relay allocations until its expiry. Existing allocations can outlast
+credential expiry according to coturn policy. Apply relay quotas and allocation-lifetime limits independently;
+native host permission still stops screen/input immediately.
+
+#### Transport compatibility and diagnostics
+
+| Transport | Current status with SIPSorcery 10.0.17 |
+|---|---|
+| STUN/UDP | Configurable; public STUN/NAT acceptance remains pending |
+| TURN-over-UDP | Real local relay test carries VP8 and DataChannel traffic |
+| TURN-over-TCP | Real local relay test carries VP8 and DataChannel traffic; relay-to-peer leg remains UDP |
+| TURN-over-TLS (`turns:`) | **Rejected**, because this library version accepts any TURN TLS certificate |
+| TURN-over-DTLS / RFC 6062 TCP relay | Not enabled or claimed |
+
+No certificate-validation bypass or silent TLS-to-TCP downgrade is added. HTTPS/WSS validation and WebRTC
+DTLS/SRTP remain enabled. Plain TURN TCP/UDP exposes relay transport metadata; it is not TURN TLS.
+Networks requiring validated TURN TLS/443 may remain unsupported until the dependency is fixed/replaced.
+The exact-version TLS implementation is in
+[RtpIceChannel.cs](https://github.com/sipsorcery-org/sipsorcery/blob/v10.0.17/src/SIPSorcery/net/ICE/RtpIceChannel.cs).
+
+Add `--relay-only` to **both** WSS clients to forbid direct fallback:
+
+```powershell
+dotnet run --project src\RemoteDesktop.Transport --no-build -- host --server https://your-server --relay-only
+dotnet run --project src\RemoteDesktop.Transport --no-build -- viewer --server https://your-server --relay-only
+```
+
+For a same-PC smoke test, retain the separate viewer `--identity-directory` described below.
+The dedicated ICE status line reports the nominated pair's local/remote candidate types, whether a relay
+candidate is selected, media protocol and local TURN transport. It never prints endpoints, SDP, usernames
+or credentials. `media=udp; local TURN=Tcp` means UDP media relayed over a TCP client-to-TURN connection,
+not direct UDP. A missing TURN configuration or a failed allocation must not produce a direct session in
+relay-only mode. The normal connection setup deadline remains 20 seconds.
+
+#### coturn deployment and two-network acceptance
+
+Use maintained coturn on a separately administered server, not the experimental in-process relay used by
+tests. A starting configuration (substitute the hostname and privately provision the secret) is:
+
+```ini
+realm=relay.example.net
+fingerprint
+use-auth-secret
+static-auth-secret=REPLACE_PRIVATELY_WITH_THE_SAME_64_CHARACTER_SECRET
+listening-port=3478
+min-port=49160
+max-port=49200
+max-allocate-lifetime=600
+total-quota=8
+user-quota=2
+no-tcp-relay
+no-tls
+no-dtls
+no-cli
+no-multicast-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=::1
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+```
+
+This is a template, not a deployed or fully hardened configuration. Restrict its file to the service owner.
+Configure public listening/relay addresses and `external-ip` mapping if the VPS itself is behind NAT.
+Deny additional provider metadata/internal/service ranges (including IPv4-mapped IPv6 where applicable);
+verify that the effective rules block private/loopback relay targets. The sample intentionally cannot
+relay to private-address peers; do not weaken that policy to run same-machine public-deployment tests.
+Size bandwidth limits, quotas and relay ports for the intended use and monitor traffic charges.
+`user-quota` is per temporary username, not per paired device; `total-quota` caps aggregate allocations.
+`no-tcp-relay` disables RFC 6062, **not** the TCP client listener.
+
+Allow inbound TCP/UDP 3478, UDP 49160-49200 and the required outbound relay traffic in both provider and OS
+firewalls. HTTPS/WSS needs its own valid TLS endpoint (usually TCP 443); it is not TURN. The sample disables
+TURN TLS intentionally while the native dependency cannot validate it.
+
+Acceptance procedure:
+
+1. Deploy valid HTTPS/WSS plus coturn, configure matching secrets privately, and test that anonymous and
+   invalid/expired TURN credentials cannot allocate. Do not record credentials in the report.
+2. Connect two Windows PCs behind **different NATs**, without router port forwarding. Verify consent,
+   pairing/identity and actual input; record the nominated candidate types, latency/quality and relay traffic.
+   Normal mode permits either a direct or relay path; a direct-path claim requires observing a non-relay pair.
+3. Configure **only the UDP TURN URL**, enable `--relay-only` on both clients, and verify video/input plus
+   `local=relay` on both. Repeat with **only the TCP TURN URL**, verifying `local TURN=Tcp`.
+   A list containing both URLs does not independently prove both transports.
+4. With relay-only still enabled, stop/block TURN or use a deliberately mismatched broker secret. Expect
+   an explicit failure and no direct session within the setup deadline. Restore the configuration.
+5. Test network loss/resume, explicit disconnect, disable/forget, lock/UAC and the existing DPI/monitor
+   checks. Run beyond one hour to verify credential rotation and resumed authorization on real networks.
+6. Confirm relay quotas, peer-address denials and bandwidth billing. Record environment, versions and
+   results without IPs/secrets/SDP where unnecessary. Mark unsupported TLS-only networks explicitly.
+
+Local regression tests use authenticated WSS and real relay allocations/DTLS/VP8/DataChannel exchange,
+but an isolated loopback-only SIPSorcery test relay with issued static credentials, not deployed coturn.
+That fixture's REST derivation differs from coturn, so the coturn-compatible HMAC is checked independently.
+The tests also cover issuance authorization/expiry, the exact 30-second renewal boundary and rejected
+credentials with no direct fallback throughout the setup deadline. They do **not** establish deployed
+coturn interoperability, real network restrictions, cross-NAT acceptance or one-hour physical-PC stability.
 
 ## Phase 5 - device pairing and opt-in automatic access
 
