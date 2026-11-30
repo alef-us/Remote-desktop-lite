@@ -19,6 +19,8 @@ public sealed class HostApp : Form
     private readonly int _port, _fps;
     private readonly InternetSignaling? _internet;
     private readonly string? _identityDirectory;
+    private readonly bool _relayOnly;
+    private readonly Label _iceStatus = new() { AutoSize = true, MaximumSize = new Size(650, 0) };
     private RoomTicket? _room;
     private readonly TextBox _invitation = new() { ReadOnly = true, Width = 650, Visible = false };
     private readonly ComboBox _monitors = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 500 };
@@ -39,11 +41,13 @@ public sealed class HostApp : Form
     private readonly System.Windows.Forms.Timer _expiryTimer = new() { Interval = 1000 };
     public int ExitCode { get; private set; }
 
-    public HostApp(IPAddress bind, int port, int fps, int seconds, Uri? server = null, string? identityDirectory = null)
+    public HostApp(IPAddress bind, int port, int fps, int seconds, Uri? server = null, string? identityDirectory = null,
+        bool relayOnly = false)
     {
         _bind = bind; _port = port; _fps = fps;
         _internet = server is null ? null : new InternetSignaling(server);
         _identityDirectory = identityDirectory;
+        _relayOnly = relayOnly;
         _injector = new InputInjector(new SendInputSink(), _gate, () => SystemInformation.VirtualScreen);
         Text = server is null ? "Remote Desktop Lite - attended LAN host" : "Remote Desktop Lite - WSS host";
         ClientSize = new Size(700, 340);
@@ -51,6 +55,7 @@ public sealed class HostApp : Form
         layout.Controls.Add(new Label { Text = server is null ? "Isolated LAN only: signaling is NOT encrypted." :
             "HTTPS/WSS: consent required unless automatic access is explicitly enabled for a paired device.", AutoSize = true });
         layout.Controls.Add(_monitors); layout.Controls.Add(_disconnect); layout.Controls.Add(_status);
+        layout.Controls.Add(_iceStatus);
         layout.Controls.Add(_invitation);
         if (_internet != null || identityDirectory != null) { layout.Controls.Add(_identityDisplay); layout.Controls.Add(_trusted); }
         Controls.Add(layout);
@@ -256,6 +261,7 @@ public sealed class HostApp : Form
                 _permission?.Suspend();
                 if (_permission != null) SetStatus("Input stopped. Resume available for up to 5 minutes.");
                 _link = null;
+                _iceStatus.Text = "ICE: no active connection.";
                 _connection = null;
             }
         }
@@ -300,7 +306,12 @@ public sealed class HostApp : Form
     private async Task ServeAsync(ISignaling signaling, SessionPermission permission, SessionCredentials credentials,
         ConnectionAuthentication? authentication, CancellationToken ct)
     {
-        using var link = new PeerLink(signaling, true, authentication, JsonSerializer.Serialize(permission.Grant));
+        var ice = _internet is null ? new IceConfiguration([]) :
+            await _internet.GetIceAsync(_room!.RoomId, "host", _room.HostToken, ct);
+        _iceStatus.Text = ice.Servers.Length == 0 ? "ICE: host candidates only; no STUN/TURN configured." :
+            "ICE: gathering candidates; policy=" + (_relayOnly ? "relay only" : "direct or relay") + ".";
+        using var link = new PeerLink(signaling, true, authentication, JsonSerializer.Serialize(permission.Grant), ice, _relayOnly);
+        link.PathChanged += path => { _iceStatus.Text = path.ToString(); Console.WriteLine(_iceStatus.Text); };
         _link = link;
         string peerText = authentication == null ? "LAN client" : authentication.PeerName + " [" + authentication.PeerId[..12] + "]";
         link.Status += status => SetStatus(permission.Active ? "ACTIVE: " + peerText + "; " + status : status);

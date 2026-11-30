@@ -244,10 +244,39 @@ Sources: [Hetzner pricing](https://www.hetzner.com/cloud/),
 - Local validation: **40 passing tests**, including the Phase 3 regressions, real authenticated WSS/WebRTC
   exchange, role/room isolation, TLS trust rejection and exact expiry/admission limits.
 - **Pending:** manual native-UI WSS smoke testing with trusted development TLS, outstanding Phase 3 two-PC
-  acceptance, ICE/STUN/TURN configuration and credentials, actual supported TURN transports/forced relay,
-  hosting/deployment and two different NAT networks. Phase 4 is not accepted as an internet release.
+  acceptance, production coturn interoperability, hosting/deployment and two different NAT networks.
+  ICE/credential and local forced-relay implementation is described below. Phase 4 is not accepted as an internet release.
 - No provider has been selected or purchased, no server has been deployed, and no development trust-store
   change was performed by the assistant. Local run instructions are in [README](README.md).
+
+#### ICE/STUN/TURN implementation (2026-11-30)
+
+- Added provider-neutral, bounded STUN/UDP and TURN UDP/TCP configuration on the broker. Both native WSS
+  clients fetch it for every new/resumed peer using their own room-role credentials over validated HTTPS.
+  Direct LAN remains unchanged. Empty ICE settings explicitly support local development, not NAT acceptance.
+- The broker issues one-hour coturn REST credentials; the shared secret stays server-side. Expired/revoked
+  rooms and invalid role/room tokens cannot issue credentials. Existing HTTP admission limits apply.
+  Issued relay credentials are not instantly revocable and are separate from host desktop permission.
+- Added `--relay-only` on both clients, a fail-closed check of the actual local nominated relay candidate,
+  and persistent safe path diagnostics without endpoints, SDP or credentials.
+- Connections with provisioned TURN credentials restart 30 seconds before expiry using the existing
+  authenticated five-minute resume flow and newly fetched credentials. This intentionally causes a brief
+  interruption, even on a direct path; issuance never extends host permission.
+- Verified real local TURN-over-UDP and TURN-over-TCP allocations carrying VP8 and DataChannel traffic
+  over WSS-negotiated WebRTC. Tests exercise rejected credentials with no direct fallback for the 20-second
+  setup deadline, exact renewal timing, coturn-compatible HMAC and room-role/expiry authorization.
+  The isolated experimental test relay is not production coturn; its static credential mode is used
+  because its own REST derivation differs from coturn.
+- **TLS limitation:** SIPSorcery 10.0.17 accepts any certificate for TURN TLS. `turns:` is explicitly rejected;
+  no validation bypass, silent downgrade or TLS/443 compatibility is claimed. WebRTC and HTTPS/WSS protections
+  remain enabled. Revisit this after a validated dependency fix/replacement.
+- Deployment configuration, quotas/peer-address restrictions and a reproducible UDP/TCP-only forced-relay
+  acceptance procedure are in [README](README.md#ice-and-temporary-turn-credentials).
+- Local validation: Release build succeeded with no warnings/errors; complete regression suite:
+  **65 passed, 0 failed, 0 skipped** (49 existing cases plus 16 ICE/relay cases). Whitespace checks passed.
+- **Still pending:** deployed coturn credential/interoperability checks, public STUN and real direct/relay
+  paths behind different NATs, native UI/OS input/lock/UAC acceptance, hour-long credential rotation, hosting
+  and traffic-cost measurement. No VPS was purchased or deployed; Phase 4 remains unaccepted as an internet release.
 
 ### 5. Device identity and pairing
 

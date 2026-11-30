@@ -22,19 +22,33 @@ public sealed class PeerLink : IDisposable
     private bool _remoteSet;
     private bool _disposed;
     private RTCDataChannel? _channel;
+    private readonly bool _relayOnly;
+    private readonly TimeProvider _time;
+    private readonly long _iceObtainedAt;
+    private readonly TimeSpan? _iceLifetime;
 
-    public RTCPeerConnection Peer { get; } = new(null);
+    public RTCPeerConnection Peer { get; }
+    public IcePath? SelectedPath { get; private set; }
     public Task Ready => _ready.Task;
     public Task Authorized => _authorized.Task;
     public event Action<ControlMessage>? Input;
     public event Action<string>? Status;
+    public event Action<IcePath>? PathChanged;
 
-    public PeerLink(ISignaling signaling, bool host, ConnectionAuthentication? authentication = null, string grant = "")
+    public PeerLink(ISignaling signaling, bool host, ConnectionAuthentication? authentication = null, string grant = "",
+        IceConfiguration? ice = null, bool relayOnly = false, TimeProvider? time = null)
     {
         _signaling = signaling;
         _authentication = authentication;
         _grant = grant;
         _ui = SynchronizationContext.Current ?? throw new InvalidOperationException("PeerLink needs a UI context.");
+        ice ??= new IceConfiguration([]);
+        Peer = new RTCPeerConnection(IceTransport.Configure(ice, relayOnly));
+        _relayOnly = relayOnly;
+        _time = time ?? TimeProvider.System;
+        _iceObtainedAt = _time.GetTimestamp();
+        if (ice.ExpiresAt is { } expiry)
+            _iceLifetime = expiry - _time.GetUtcNow() - TimeSpan.FromSeconds(30);
         Peer.addTrack(new MediaStreamTrack(new VideoFormat(VideoCodecsEnum.VP8, VpxCodec.PayloadId),
             host ? MediaStreamStatusEnum.SendOnly : MediaStreamStatusEnum.RecvOnly));
         Peer.onicecandidate += candidate =>
@@ -44,9 +58,12 @@ public sealed class PeerLink : IDisposable
         Peer.onconnectionstatechange += state => Post(() =>
         {
             Status?.Invoke($"WebRTC: {state}");
+            if (state == RTCPeerConnectionState.connected) UpdatePath();
             if (state is RTCPeerConnectionState.failed or RTCPeerConnectionState.closed or RTCPeerConnectionState.disconnected)
                 Fail(new IOException($"WebRTC connection {state}."));
         });
+        Peer.onicecandidateerror += (_, _) => Post(() =>
+            Status?.Invoke("ICE candidate gathering failed; check server reachability, credentials and supported transport."));
         Peer.ondatachannel += channel => Post(() => Attach(channel));
     }
 
@@ -63,7 +80,7 @@ public sealed class PeerLink : IDisposable
     {
         if (_channel != null || channel.label != "control") throw new InvalidDataException("Unexpected DataChannel.");
         _channel = channel;
-        channel.onopen += () => Post(() => _ready.TrySetResult());
+        channel.onopen += () => Post(MarkReady);
         channel.onclose += () => Post(() => Fail(new IOException("Control channel closed.")));
         channel.onmessage += (_, _, data) => Post(() =>
         {
@@ -73,7 +90,26 @@ public sealed class PeerLink : IDisposable
             if (!message.IsValid) throw new InvalidDataException("Invalid remote input.");
             Input?.Invoke(message);
         });
-        if (channel.readyState == RTCDataChannelState.open) _ready.TrySetResult();
+        if (channel.readyState == RTCDataChannelState.open) MarkReady();
+    }
+
+    private void MarkReady()
+    {
+        UpdatePath();
+        if (_relayOnly && SelectedPath?.LocalType != RTCIceCandidateType.relay)
+            throw new InvalidDataException("Relay-only policy was not satisfied; refusing this connection.");
+        _ready.TrySetResult();
+    }
+
+    private void UpdatePath()
+    {
+        var pair = Peer.GetRtpChannel().NominatedEntry;
+        if (pair is null) return;
+        var path = new IcePath(pair.LocalCandidate.type, pair.RemoteCandidate.type, pair.LocalCandidate.protocol,
+            pair.LocalCandidate.type == RTCIceCandidateType.relay ? pair.LocalCandidate.IceServer?.Protocol : null);
+        if (path == SelectedPath) return;
+        SelectedPath = path;
+        PathChanged?.Invoke(path);
     }
 
     public void Send(ControlMessage message)
@@ -169,6 +205,9 @@ public sealed class PeerLink : IDisposable
         while (true)
         {
             await Task.Delay(1000, ct);
+            if (_iceLifetime is { } lifetime && _time.GetElapsedTime(_iceObtainedAt) >= lifetime)
+                throw new IOException("TURN credentials nearing expiry; reconnecting with fresh credentials.");
+            UpdatePath();
             if (Environment.TickCount64 - _lastPong > 6000) throw new TimeoutException("Signaling heartbeat lost.");
             _signaling.Send("ping", "");
         }

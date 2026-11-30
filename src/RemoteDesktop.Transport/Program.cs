@@ -11,6 +11,7 @@ static class Program
             Console.WriteLine("       RemoteDesktop.Transport viewer [--port 9477] [--address 127.0.0.1]");
             Console.WriteLine("WSS mode: add --server https://your-server (host reads RDL_OWNER_TOKEN; viewer prompts for invitation).");
             Console.WriteLine("Optional WSS --identity-directory PATH isolates a test identity; default is the current Windows profile.");
+            Console.WriteLine("Optional WSS --relay-only requires TURN and forbids direct ICE fallback.");
             return 2;
         }
 
@@ -22,6 +23,8 @@ static class Program
         try
         {
             Uri? server = Array.IndexOf(args, "--server") < 0 ? null : InternetSignaling.ValidateServer(Arg(args, "--server", ""));
+            bool relayOnly = Array.IndexOf(args, "--relay-only") >= 0;
+            if (relayOnly && server is null) throw new ArgumentException("--relay-only requires WSS --server mode.");
             if (server != null && (Array.IndexOf(args, "--bind") >= 0 || Array.IndexOf(args, "--address") >= 0))
                 throw new ArgumentException("Do not combine --server with direct LAN --bind/--address.");
             string? identityDirectory = Array.IndexOf(args, "--identity-directory") < 0 ? null : Arg(args, "--identity-directory", "");
@@ -32,12 +35,12 @@ static class Program
             {
                 int fps = Arg(args, "--fps", 15), seconds = Arg(args, "--seconds", 0);
                 if (fps is < 1 or > 60 || seconds < 0) throw new ArgumentException("FPS must be 1..60; seconds must be nonnegative.");
-                using var host = new HostApp(System.Net.IPAddress.Parse(Arg(args, "--bind", "127.0.0.1")), port, fps, seconds, server, identityDirectory);
+                using var host = new HostApp(System.Net.IPAddress.Parse(Arg(args, "--bind", "127.0.0.1")), port, fps, seconds, server, identityDirectory, relayOnly);
                 cts.Token.Register(() => host.BeginInvoke(host.Close));
                 Application.Run(host);
                 return host.ExitCode;
             }
-            using var viewer = new ViewerApp(Arg(args, "--address", "127.0.0.1"), port, server, identityDirectory);
+            using var viewer = new ViewerApp(Arg(args, "--address", "127.0.0.1"), port, server, identityDirectory, relayOnly);
             cts.Token.Register(() => viewer.BeginInvoke(viewer.Close));
             Application.Run(viewer);
             return viewer.ExitCode;

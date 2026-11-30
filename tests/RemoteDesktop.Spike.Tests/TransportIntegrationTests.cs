@@ -207,7 +207,8 @@ public sealed class TransportIntegrationTests
             {
                 await peer.Ready.WaitAsync(timeout.Token);
                 peer.ConfirmActivation();
-                while (!viewer.Controls.OfType<Label>().Single().Text.StartsWith("CONNECTED:", StringComparison.Ordinal))
+                while (!viewer.Controls.OfType<Label>().Single(label => label.Name == "ConnectionStatus")
+                    .Text.StartsWith("CONNECTED:", StringComparison.Ordinal))
                     await Task.Delay(20, timeout.Token);
                 var onKeyDown = typeof(Control).GetMethod("OnKeyDown", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
                 viewer.Controls.OfType<Button>().Single().Focus();

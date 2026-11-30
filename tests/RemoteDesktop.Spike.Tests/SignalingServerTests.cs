@@ -203,7 +203,7 @@ public sealed class SignalingServerTests
         public Uri PlainAddress { get; private set; } = null!;
         public HttpClient Http { get; private set; } = null!;
 
-        private Server()
+        private Server(IReadOnlyDictionary<string, string?>? configuration, TimeProvider? time)
         {
             using var key = RSA.Create(2048);
             var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
@@ -219,6 +219,12 @@ public sealed class SignalingServerTests
             _app = SignalingApplication.Build([], builder =>
             {
                 builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["RDL_OWNER_TOKEN"] = Owner });
+                builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["RDL_STUN_URLS"] = null, ["RDL_TURN_URLS"] = null, ["RDL_TURN_SECRET"] = null
+                });
+                if (configuration != null) builder.Configuration.AddInMemoryCollection(configuration);
+                if (time != null) builder.Services.AddSingleton(time);
                 builder.Logging.ClearProviders();
                 builder.WebHost.ConfigureKestrel(options =>
                 {
@@ -228,9 +234,10 @@ public sealed class SignalingServerTests
             });
         }
 
-        public static async Task<Server> StartAsync()
+        public static async Task<Server> StartAsync(IReadOnlyDictionary<string, string?>? configuration = null,
+            TimeProvider? time = null)
         {
-            var server = new Server();
+            var server = new Server(configuration, time);
             try
             {
                 await server._app.StartAsync();
