@@ -2,7 +2,8 @@
 
 Status: working draft for agreement; Phase 1 is conditionally accepted, Phase 3 has a locally tested
 attended prototype, and Phase 4 has an HTTPS/WSS foundation. Two-PC LAN/NAT acceptance and deferred
-validation are still pending.
+validation are still pending. Phase 5 identity, pairing and opt-in automatic access have a local prototype;
+two-PC pairing and internet release acceptance remain pending.
 Plan: [roadmap](ROADMAP.md).
 
 Explicit user decisions take precedence. Assistant suggestions are not chosen stack or approved requirements.
@@ -23,8 +24,9 @@ It is a limited remote-access tool, not a full TeamViewer replacement.
 | R-04 | First release: attended access | The host user starts the app and explicitly allows the session |
 | R-05 | Target mode: unattended access | Later: connection of a pre-trusted device without per-session confirmation |
 
-For unattended access a private key is planned. Pairing, key format, an extra password, certificates and
-session tokens are not decided yet.
+Phase 5 adds mutual key-based pairing and opt-in automatic access while the host application is running.
+Service-managed startup remains Phase 6. The prototype uses Windows-profile CNG ECDSA P-256/SHA-256 keys
+and versioned, connection-bound proof; release suitability still needs two-PC validation.
 
 ## 3. Proposed first-release scope
 
@@ -57,6 +59,45 @@ Out of scope for the first release: unattended access, Windows service, lock scr
 operators or monitors at once, file transfer, clipboard sharing, audio, session recording, remote printing.
 Wake-on-LAN is deferred (late phase or a separate utility).
 
+### Phase 5 identity, pairing and automatic access (agreed 2026-11-28)
+
+These post-first-release capabilities have a local native-WSS prototype, not two-PC acceptance or a
+change to the explicit isolated Phase 3 LAN exception.
+
+- Both native applications have a persistent key identity scoped to their installation/Windows profile.
+  Store private keys protected and non-exportable in that profile; no backup/export is planned.
+  Losing the key requires explicit identity reset and new pairing, not silent replacement.
+- Pairing pins both public keys after local confirmation and independent fingerprint/QR verification
+  through a trusted channel. An invitation starts pairing, not desktop access. Device names, IP addresses
+  and broker admission tokens do not prove identity.
+- Authenticate both endpoints on every new session and resume with fresh, replay-resistant proof bound
+  to the identities, roles, session/attempt, permissions and negotiated WebRTC DTLS fingerprints.
+  The host checks its own grants before capture/input. A changed pinned key is an explicit error.
+- Pairing alone does not waive consent. Automatic access is disabled by default and explicitly enabled
+  per trusted controller on the host. It works only with the host app running in an available, unlocked
+  interactive session and only within the locally granted permissions/monitor.
+- **Disconnect session** stops capture/input, releases held input and invalidates the session/resume
+  secret, but preserves pairing and automatic permission. The native viewer stops retries; a new request
+  can be accepted automatically. This action is not a ban on future connections.
+- **Disable automatic access** ends current access and resume permission but preserves pairing.
+  New sessions require consent until the owner explicitly enables automatic access again.
+- **Forget device** ends current access/resume and removes trust and automatic permission.
+  Trusted access requires new pairing; the unpaired attended flow never silently restores trust.
+- Network interruption retains the five-minute window for the same identity, secret and permissions,
+  with fresh connection-bound proof. Expiry ends resume, not persistent trust/automatic permission.
+  Later requests are new sessions and require consent unless automatic access is enabled.
+- Lock/sign-out, application exit, local termination and revocation invalidate the current session and
+  its secret. No old session resumes after restart/unlock; new access must be authenticated and permitted.
+  A locked/unavailable Windows session cannot accept remote control.
+- HTTPS/WSS remains required. Independent pairing and endpoint proof remove reliance on the broker for
+  paired-device identity, not for availability or metadata confidentiality. Private keys stay local.
+- The running host registers a stable public-key identity and admitted paired controllers with the broker.
+  A paired viewer can request routing without another invitation only after fresh, single-use proof of
+  key ownership (two-minute challenge). Admission is separate from native endpoint authentication and
+  host-owned automatic/attended permissions. Server restart loses routes; the running host registers again.
+- No service, automatic startup, Windows login, lock-screen/UAC control or key migration to a service
+  account is included in Phase 5. Define service/agent identity access separately before Phase 6.
+
 ## 4. Minimum security requirements (proposal)
 
 The following requirements apply to the first internet release. Phase 3 has the explicitly limited LAN
@@ -88,7 +129,7 @@ The Phase 4 common foundation uses an ASP.NET Core HTTPS/WSS broker with outboun
 Room creation requires a private server-owner bearer credential; separate host/viewer credentials admit
 participants to a room, not to desktop access. An initial invitation expires after 15 minutes. Host
 confirmation and the five-minute network-loss resume policy remain mandatory. The signaling service is
-trusted with connection metadata; independent device-key verification remains Phase 5. Direct plaintext
+trusted with connection metadata; Phase 5 adds independent pairing and endpoint key verification. Direct plaintext
 LAN mode is explicit and must never be an automatic fallback from secured signaling.
 Hosting provider and STUN/TURN integration are not yet selected/implemented.
 Hardware H.264 is an optional future acceleration candidate, not a current requirement; its availability
@@ -110,8 +151,8 @@ The home computer does not host the public page.
 | UI and supported Windows/.NET versions | Before extending the local spike |
 | WebRTC library, codec, frame path to encoder | SIPSorcery/software VP8 for the spike; release suitability and optional hardware H.264 remain to be validated |
 | VPS or managed services; cost, region, relay traffic limits | Before internet tests |
-| First-release authentication, pairing, server trust model | Temporary invitation and trusted HTTPS/WSS signaling agreed; independent device-key pairing remains Phase 5 |
-| Key storage and unattended-access protocol | Before trusted devices |
+| First-release authentication, pairing, server trust model | Temporary invitation/trusted HTTPS/WSS for the first release; Phase 5 mutual pairing/key proof implemented locally, two-PC acceptance pending |
+| Key storage and unattended-access protocol | CNG non-exportable Windows-profile P-256 key, explicit re-pairing after loss; opt-in automatic access in Phase 5, service lifecycle/identity access in Phase 6 |
 | FPS, latency, CPU/GPU, memory targets | After spike measurements, before release acceptance |
 | Behaviour on network loss, lock, user-session change | Before release acceptance |
 

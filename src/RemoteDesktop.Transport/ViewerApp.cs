@@ -14,6 +14,13 @@ public sealed class ViewerApp : Form
     private readonly string _address;
     private readonly int _port;
     private readonly InternetSignaling? _internet;
+    private readonly string? _identityDirectory;
+    private DeviceIdentity? _identity;
+    private bool _pairRequested;
+    private bool _automaticRequested;
+    private string? _expectedHost;
+    private readonly TextBox _identityDisplay = new() { ReadOnly = true, Dock = DockStyle.Top };
+    private readonly Button _trusted = new() { Text = "Trusted devices", Dock = DockStyle.Top, Enabled = false };
     private string? _roomId, _viewerToken;
     private readonly Label _status = new() { Dock = DockStyle.Top, Height = 36 };
     private readonly Button _disconnect = new() { Text = "Disconnect", Dock = DockStyle.Top };
@@ -29,13 +36,24 @@ public sealed class ViewerApp : Form
     private long? _lostAt;
     public int ExitCode { get; private set; }
 
-    public ViewerApp(string address, int port, Uri? server = null)
+    public ViewerApp(string address, int port, Uri? server = null, string? identityDirectory = null)
     {
         _address = address; _port = port;
         _internet = server is null ? null : new InternetSignaling(server);
+        _identityDirectory = identityDirectory;
         Text = server is null ? "Remote Desktop Lite - attended LAN viewer" : "Remote Desktop Lite - attended WSS viewer";
         ClientSize = new Size(1000, 650);
         Controls.Add(_picture); Controls.Add(_disconnect); Controls.Add(_status);
+        if (_internet != null)
+        {
+            Controls.Add(_identityDisplay); Controls.Add(_trusted);
+            _trusted.Click += (_, _) =>
+            {
+                if (_identity is null) return;
+                TrustDialogs.Manage(this, _identity, null, key => { if (key == _expectedHost) Close(); },
+                    error => { ExitCode = 1; SetStatus("Trust policy failed: " + error); Close(); });
+            };
+        }
         KeyPreview = true;
         _disconnect.Click += (_, _) => Close();
         _paintTimer.Tick += (_, _) =>
@@ -80,7 +98,13 @@ public sealed class ViewerApp : Form
             _paintTimer.Start();
             try
             {
-                if (_internet != null && !ReadInvitation()) { SetStatus("Connection cancelled."); return; }
+                if (_internet != null)
+                {
+                    _identity = TrustDialogs.Open(this, _identityDirectory);
+                    _identityDisplay.Text = "My fingerprint: " + _identity.Id;
+                    _trusted.Enabled = true;
+                    if (!ReadInvitation()) { SetStatus("Connection cancelled."); return; }
+                }
                 await ConnectLoopAsync();
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
@@ -108,19 +132,32 @@ public sealed class ViewerApp : Form
 
     private bool ReadInvitation()
     {
-        using var dialog = new Form { Text = "Private session invitation", ClientSize = new Size(650, 130),
+        using var dialog = new Form { Text = "Private session invitation", ClientSize = new Size(650, 185),
             StartPosition = FormStartPosition.CenterParent };
         var input = new TextBox { Left = 12, Top = 40, Width = 620, UseSystemPasswordChar = true };
-        var ok = new Button { Text = "Connect", Left = 12, Top = 80, DialogResult = DialogResult.OK };
-        dialog.Controls.Add(new Label { Text = "Paste the room-id:secret invitation from the host (valid for 15 minutes).",
+        var target = new ComboBox { Left = 12, Top = 80, Width = 620, DropDownStyle = ComboBoxStyle.DropDownList };
+        target.Items.Add("Unpaired attended access (no automatic permission)");
+        target.Items.Add("Pair a new device (independent fingerprint verification)");
+        foreach (var peer in _identity!.Peers.Where(peer => peer.Confirmed)) target.Items.Add(peer);
+        target.SelectedIndex = target.Items.Count > 2 ? 2 : 0;
+        input.Enabled = target.SelectedItem is not TrustedDevice;
+        target.SelectedIndexChanged += (_, _) => input.Enabled = target.SelectedItem is not TrustedDevice;
+        var ok = new Button { Text = "Connect", Left = 12, Top = 130, DialogResult = DialogResult.OK };
+        dialog.Controls.Add(new Label { Text = "Select a trusted host, or paste an invitation for attended access/new pairing.",
             Left = 12, Top = 12, AutoSize = true });
-        dialog.Controls.Add(input); dialog.Controls.Add(ok);
+        dialog.Controls.Add(input); dialog.Controls.Add(target); dialog.Controls.Add(ok);
         dialog.AcceptButton = ok;
         if (dialog.ShowDialog(this) != DialogResult.OK) return false;
-        string[] parts = input.Text.Trim().Split(':');
-        if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "N", out _) || !SignalingProtocol.ValidToken(parts[1]))
-            throw new ArgumentException("Invalid session invitation.");
-        _roomId = parts[0]; _viewerToken = parts[1];
+        _pairRequested = target.SelectedIndex == 1;
+        _expectedHost = (target.SelectedItem as TrustedDevice)?.PublicKey;
+        _automaticRequested = _expectedHost != null;
+        if (_expectedHost == null)
+        {
+            string[] parts = input.Text.Trim().Split(':');
+            if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "N", out _) || !SignalingProtocol.ValidToken(parts[1]))
+                throw new ArgumentException("Invalid session invitation.");
+            _roomId = parts[0]; _viewerToken = parts[1];
+        }
         return true;
     }
 
@@ -133,11 +170,26 @@ public sealed class ViewerApp : Form
                 SetStatus(_credentials is null ? "Connecting; waiting for host approval." : "Attempting session resume.");
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(10));
+                if (_internet != null && _automaticRequested && _credentials == null)
+                {
+                    var route = await _internet.ResolveAsync(_expectedHost!, _identity!, timeout.Token);
+                    _roomId = route.RoomId; _viewerToken = route.ViewerToken;
+                }
                 using ISignaling signaling = _internet is null
                     ? await TcpSignaling.ConnectAsync(_address, _port, timeout.Token)
                     : await _internet.ConnectAsync(_roomId!, "viewer", _viewerToken!, timeout.Token);
                 _signaling = signaling;
-                signaling.Send("hello", JsonSerializer.Serialize(_credentials ?? new SessionCredentials("", "")));
+                ConnectionAuthentication? authentication = null;
+                var credentials = _credentials ?? new SessionCredentials("", "");
+                if (_identity != null)
+                {
+                    _identity.EnsureCurrent();
+                    authentication = await DeviceSession.ConnectAsync(signaling, _identity, credentials, _pairRequested,
+                        _expectedHost, (key, name) => TrustDialogs.ConfirmPair(this, _identity, key, name), _lifetime.Token, _automaticRequested);
+                    _expectedHost = authentication.PeerKey;
+                    _pairRequested = false;
+                }
+                else signaling.Send("hello", JsonSerializer.Serialize(credentials));
                 var response = await signaling.ReceiveAsync(_lifetime.Token);
                 if (response.Kind == "denied")
                 {
@@ -150,9 +202,16 @@ public sealed class ViewerApp : Form
                     ?? throw new InvalidDataException("Missing host grant.");
                 if (grant.Width <= 0 || grant.Height <= 0) throw new InvalidDataException("Invalid approved monitor.");
                 _credentials = grant.Credentials;
-                await RunPeerAsync(signaling);
+                await RunPeerAsync(signaling, authentication, response.Payload);
             }
             catch (SessionEndedException ex) { _credentials = null; SetStatus(ex.Message); return; }
+            catch (DeviceAuthenticationException ex)
+            {
+                _credentials = null;
+                try { _signaling?.Send("disconnect", ""); }
+                catch (IOException notification) { SetStatus("Disconnect notification failed: " + notification.Message); }
+                ClearImage(); ExitCode = 1; SetStatus("Device authentication failed: " + ex.Message); return;
+            }
             catch (RoomExpiredException ex) { _credentials = null; SetStatus(ex.Message); return; }
             catch (SignalingAuthenticationException)
             {
@@ -177,9 +236,9 @@ public sealed class ViewerApp : Form
         }
     }
 
-    private async Task RunPeerAsync(ISignaling signaling)
+    private async Task RunPeerAsync(ISignaling signaling, ConnectionAuthentication? authentication, string grant)
     {
-        using var link = new PeerLink(signaling, false);
+        using var link = new PeerLink(signaling, false, authentication, grant);
         using var decoder = new VpxVideoEncoder();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var decodeLock = new object();
@@ -291,6 +350,7 @@ public sealed class ViewerApp : Form
             _paintTimer.Dispose();
             ClearImage();
             _lifetime.Dispose();
+            _identity?.Dispose();
         }
         base.Dispose(disposing);
     }

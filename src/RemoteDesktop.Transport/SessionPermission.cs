@@ -18,12 +18,14 @@ public sealed class SessionPermission
     public static readonly TimeSpan ResumeWindow = SignalingProtocol.ResumeLifetime;
     public string SessionId { get; } = Guid.NewGuid().ToString("N");
     public Rectangle MonitorBounds { get; }
+    public string? DeviceId { get; }
     public bool Active { get; private set; }
     public bool Expired => _revoked || (!Active && _time.GetElapsedTime(_disconnectedAt) >= ResumeWindow);
 
-    public SessionPermission(Rectangle monitorBounds, TimeProvider? time = null)
+    public SessionPermission(Rectangle monitorBounds, TimeProvider? time = null, string? deviceId = null)
     {
         MonitorBounds = monitorBounds;
+        DeviceId = deviceId;
         _time = time ?? TimeProvider.System;
         _disconnectedAt = _time.GetTimestamp();
     }
@@ -40,6 +42,9 @@ public sealed class SessionPermission
         return Convert.FromHexString(credentials.Secret, supplied, out _, out int written) == System.Buffers.OperationStatus.Done && written == 32 &&
             CryptographicOperations.FixedTimeEquals(_secret, supplied);
     }
+
+    public bool CanResume(SessionCredentials credentials, string? deviceId) =>
+        deviceId == DeviceId && CanResume(credentials);
 
     public bool Activate(SessionCredentials credentials)
     {

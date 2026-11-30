@@ -10,6 +10,9 @@ namespace RemoteDesktop.Transport;
 public sealed class PeerLink : IDisposable
 {
     private readonly ISignaling _signaling;
+    private readonly ConnectionAuthentication? _authentication;
+    private readonly string _grant;
+    private string _offer = "", _answer = "";
     private readonly SynchronizationContext _ui;
     private readonly Queue<RTCIceCandidateInit> _pendingIce = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -26,9 +29,11 @@ public sealed class PeerLink : IDisposable
     public event Action<ControlMessage>? Input;
     public event Action<string>? Status;
 
-    public PeerLink(ISignaling signaling, bool host)
+    public PeerLink(ISignaling signaling, bool host, ConnectionAuthentication? authentication = null, string grant = "")
     {
         _signaling = signaling;
+        _authentication = authentication;
+        _grant = grant;
         _ui = SynchronizationContext.Current ?? throw new InvalidOperationException("PeerLink needs a UI context.");
         Peer.addTrack(new MediaStreamTrack(new VideoFormat(VideoCodecsEnum.VP8, VpxCodec.PayloadId),
             host ? MediaStreamStatusEnum.SendOnly : MediaStreamStatusEnum.RecvOnly));
@@ -86,7 +91,8 @@ public sealed class PeerLink : IDisposable
             Attach(await Peer.createDataChannel("control", new RTCDataChannelInit { ordered = true }));
             var offer = Peer.createOffer();
             await Peer.setLocalDescription(offer);
-            _signaling.Send("offer", offer.toJSON());
+            _offer = offer.toJSON();
+            SendDescription("offer", _offer);
         }
         var reader = ReadAsync(host, lifetime.Token);
         var watchdog = WatchAsync(lifetime.Token);
@@ -112,17 +118,30 @@ public sealed class PeerLink : IDisposable
             {
                 case "offer" when !host && !_remoteSet:
                 case "answer" when host && !_remoteSet:
-                    if (!RTCSessionDescriptionInit.TryParse(message.Payload, out var description) ||
+                case "signed-offer" when !host && !_remoteSet:
+                case "signed-answer" when host && !_remoteSet:
+                    string payload = message.Payload;
+                    if (_authentication != null)
+                    {
+                        var signed = DeviceAuthentication.Read<SignedDescription>(message, host ? "signed-answer" : "signed-offer");
+                        payload = _authentication.VerifyDescription(signed, host ? _offer : "", _grant);
+                        RequireFingerprint(payload);
+                    }
+                    else if (message.Kind.StartsWith("signed-", StringComparison.Ordinal))
+                        throw new DeviceAuthenticationException("Signed session cannot fall back to unauthenticated WebRTC.");
+                    if (!RTCSessionDescriptionInit.TryParse(payload, out var description) ||
                         description.type != (host ? RTCSdpType.answer : RTCSdpType.offer) ||
                         Peer.setRemoteDescription(description) != SetDescriptionResultEnum.OK)
                         throw new InvalidDataException("WebRTC description was rejected.");
                     _remoteSet = true;
+                    if (host) _answer = payload; else _offer = payload;
                     while (_pendingIce.TryDequeue(out var queued)) Peer.addIceCandidate(queued);
                     if (!host)
                     {
                         var answer = Peer.createAnswer();
                         await Peer.setLocalDescription(answer);
-                        _signaling.Send("answer", answer.toJSON());
+                        _answer = answer.toJSON();
+                        SendDescription("answer", _answer);
                     }
                     break;
                 case "ice":
@@ -135,6 +154,8 @@ public sealed class PeerLink : IDisposable
                 case "ping": _signaling.Send("pong", ""); break;
                 case "pong": _lastPong = Environment.TickCount64; break;
                 case "active" when !host && _remoteSet && !_authorized.Task.IsCompleted:
+                    if (_authentication != null)
+                        _authentication.VerifyActivation(message.Payload, _offer, _answer, _grant);
                     _authorized.TrySetResult();
                     break;
                 case "disconnect": throw new SessionEndedException("Peer explicitly disconnected.");
@@ -154,7 +175,26 @@ public sealed class PeerLink : IDisposable
     }
 
     public void Disconnect() => _signaling.Send("disconnect", "");
-    public void ConfirmActivation() => _signaling.Send("active", "");
+    public void ConfirmActivation() => _signaling.Send("active",
+        _authentication?.SignActivation(_offer, _answer, _grant) ?? "");
+
+    private void SendDescription(string kind, string description)
+    {
+        if (_authentication == null) _signaling.Send(kind, description);
+        else
+        {
+            RequireFingerprint(description);
+            DeviceAuthentication.Send(_signaling, "signed-" + kind,
+                _authentication.SignDescription(description, kind == "answer" ? _offer : "", _grant));
+        }
+    }
+
+    private static void RequireFingerprint(string payload)
+    {
+        if (!RTCSessionDescriptionInit.TryParse(payload, out var description) ||
+            !description.sdp.Split('\n').Any(line => line.TrimEnd('\r').StartsWith("a=fingerprint:sha-256 ", StringComparison.OrdinalIgnoreCase)))
+            throw new DeviceAuthenticationException("Signed WebRTC description must include a SHA-256 DTLS fingerprint.");
+    }
 
     public void Dispose()
     {
