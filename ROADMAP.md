@@ -251,12 +251,128 @@ Sources: [Hetzner pricing](https://www.hetzner.com/cloud/),
 
 ### 5. Device identity and pairing
 
-Define the trust model and protocol, protected key storage, pairing confirmation, proof of private-key
-ownership, replay protection and device revocation. Choose certificate/token formats only when needed.
+#### Agreed scope (2026-11-28)
 
-### 6. Unattended access
+Plan persistent identity and mutual pairing for the native Windows applications. The user also approved
+automatic access for explicitly selected trusted devices in this phase; service-managed unattended access
+and startup after reboot remain Phase 6. Phase 5 now has a locally tested prototype, not two-PC acceptance.
 
-Enable only by explicit owner configuration and only for trusted devices.
+- Pairing and automatic access are separate permissions. Pairing alone does not remove session confirmation.
+  Automatic access is off by default and must be enabled locally on the host for each trusted controller.
+- Automatic access works with the host application running in the available, unlocked interactive session.
+  It does not provide Windows login, lock-screen/UAC control, a Windows service or automatic startup.
+- Verify the initial pairing through an independent trusted channel using public-key fingerprints/QR.
+  HTTPS/WSS remains mandatory, but the broker must not be able to substitute a paired device's identity.
+- Store a protected, non-exportable private key in the Windows profile. Losing the key or reinstalling
+  without it requires new pairing; key export, backup and recovery are out of scope.
+- Identity belongs to an application installation/Windows profile, not a hardware identifier, IP address
+  or display name. Specify service/agent access to identity before Phase 6; do not assume a Session 0
+  service can read the interactive user's key or copy it into a service account.
+
+#### Disconnect and trust controls (agreed)
+
+| Local host action | Current session | Next connection |
+|---|---|---|
+| Disconnect session | Stop capture/input, release held input, invalidate the session and its resume secret | Pairing and automatic-access permission remain; a new authenticated connection may be accepted without host confirmation |
+| Disable automatic access | End the current session and invalidate its resume permission | Keep pairing; require host confirmation for new sessions until automatic access is explicitly enabled again |
+| Forget device | End the current session and invalidate its resume permission | Remove local trust and automatic-access permission; require fresh pairing before trusted access |
+
+After explicit disconnect, the native viewer stops its reconnect loop; the user can initiate a new connection.
+This is viewer UX, not a host-side ban: a trusted client retaining automatic permission can initiate a fresh
+request. Use Disable automatic access or Forget device when future automatic connections must be prevented.
+Automatic access does not bypass a denial of the current request.
+
+Network loss keeps the existing five-minute resume policy. Resume requires the same paired identity,
+the session-bound secret and fresh proof bound to the replacement connection; failed attempts do not
+extend the deadline. Expiry ends resume permission, not persistent pairing or automatic-access permission.
+A later connection is a new authenticated session, with consent unless automatic access is enabled.
+Lock/sign-out and application exit invalidate the active session and resume secret; no control is allowed
+in a locked/unavailable session. Persistent trust does not make an old session valid after restart/unlock.
+
+#### Implementation order
+
+1. **Specify identity and authorization before coding.** Define versioned public-key encoding, device ID,
+   a bounded signed handshake transcript, permissions and lifecycle states. The implementation uses
+   Windows CNG ECDSA P-256/SHA-256 and standard .NET cryptography; local persistence and non-exportability
+   checks passed. Wire signatures use fixed-size IEEE P1363 encoding, not a custom signature algorithm.
+2. **Add protected local identity and trust storage.** Generate/load the non-exportable key; restrict
+   key/store access to the owning Windows profile. Persist pinned peer public keys and host-owned policy
+   atomically. Missing/corrupt keys or policy must produce a visible error and fail closed, not silently
+   create a replacement trusted identity. Provide an explicit reset/re-pair path.
+3. **Implement mutual pairing.** Use a short-lived invitation (retain the current 15-minute limit) to
+   start pairing, not to grant desktop access. Show both identities and require local confirmation after
+   fingerprint/QR verification through an independent channel. Bind confirmation to the exact keys and
+   attempt, reject expired/reused attempts, and handle interrupted or one-sided completion explicitly.
+   Device names are labels, not proof; use full public-key fingerprints rather than inventing a short
+   numeric verification scheme. Never silently replace a pinned key on mismatch.
+4. **Authenticate every session and resume.** Require mutual fresh proof of private-key ownership.
+   Bind signatures to protocol version, both identities/roles, a unique attempt, fresh challenges,
+   session ID, requested permissions and both negotiated WebRTC DTLS fingerprints. Specify canonical
+   encoding, size limits, timeouts and replay rejection before implementation. Verify the proof and
+   host policy before capture/input or activation; retained pairing is not a bearer reconnect credential.
+   Keep server routing/admission credentials separate from endpoint authorization; evolve the current
+   broker/client message contract consistently without relying on the owner token as device identity.
+5. **Add local policy and UI.** List trusted peers, show verified identity and authentication failures,
+   enable automatic access explicitly per controller, and implement the three distinct controls above.
+   Bound grants to the allowed view/control scope and selected monitor; a client cannot expand them.
+   Keep unpaired attended invitations working without granting persistent trust or automatic access.
+6. **Test and document.** Add focused identity/store, pairing, handshake/replay, policy and revocation tests;
+   exercise real HTTPS/WSS/WebRTC integration. Then run two-PC acceptance with the private keys retained
+   across application restarts and automatic startup still disabled.
+
+#### Acceptance
+
+- Both peers recognize the pinned counterpart after application restart. Private keys never appear in the broker,
+  repository, logs or invitations; no private-key export is provided.
+- Wrong fingerprints, changed keys, signatures from another device, replayed/expired pairing or session
+  proofs, role/session/DTLS substitution and corrupt trust state fail closed before screen/input.
+  A broker that substitutes identities cannot pass independent pairing verification or impersonate a
+  paired device; availability and metadata protection are not guaranteed against a malicious broker.
+- Pairing alone still requires consent. Only an explicitly enabled peer gets a new automatic session;
+  another peer cannot inherit its rights or broaden permissions.
+- Disconnect invalidates resume and stops viewer retries, while a deliberate new connection can use the
+  retained automatic grant. Disabling automatic access requires consent next time; forgetting requires
+  new pairing. Both restrictive actions stop current access and invalidate resume immediately.
+- Network-loss resume is limited to five minutes and the same identity/permissions. Expiry, denial,
+  lock/sign-out, key loss and application exit never revive the previous session or leave held input.
+- Key loss is recoverable through explicit reset and new pairing; neither peer silently trusts a new key.
+  Service-account key access and lock-screen control are not claimed.
+
+Planning and local implementation can proceed before Phase 4 acceptance. A usable internet release still
+requires the outstanding Phase 3 two-PC checks and Phase 4 TLS/UI, STUN/TURN, deployment and different-NAT
+acceptance; Phase 5 does not substitute for those transport checks.
+
+#### Local implementation
+
+- Added Windows-profile CNG identity, owner-restricted atomic trust storage, explicit reset after key/store
+  loss and fail-closed handling of corrupt/concurrently changed policy. Keys are non-exportable; no TPM,
+  export/backup or service-account migration is claimed.
+- Native WSS applications now perform mutual fresh identity proof. Pairing requires full-fingerprint
+  verification through an independent channel and signed confirmation from both peers; interrupted
+  completion is visible and cannot enable automatic access.
+- Signed negotiation binds the identities, fresh nonces, requested authorization mode, session/resume,
+  exact grant and both SDP descriptions/DTLS fingerprints. Activation is signed; no native WSS downgrade
+  to legacy unsigned negotiation is allowed. Explicit direct LAN behavior is preserved.
+- Added per-controller opt-in automatic view/control grants restricted to a selected monitor name/bounds,
+  trusted-device UI and separate disconnect/disable/forget actions. Input stops on interactive/Secure Desktop
+  unavailability; no automatic startup or Windows service is added.
+- Added stable host routing so paired clients do not need a new invitation for every new session. Owner-
+  authenticated registration admits only locally paired public keys; viewers prove ownership with a
+  single-use, two-minute routing challenge. These admission credentials do not replace endpoint permission.
+  Routing remains memory-only on the server; the running host registers again after expiry/restart.
+- Local tests include real mutual WSS pairing and signed WebRTC video/input/resume, CNG persistence and
+  non-exportability, invalid/replayed/substituted proofs, policy corruption, monitor-scoped automatic
+  access, actual host disconnect/disable/forget UI, routing authorization and exact challenge expiry.
+- Release build and complete regression suite: **49 passed, 0 failed, 0 skipped**. Whitespace validation
+  passed; source/tests and published documentation remain English.
+- **Pending acceptance:** independent manual pairing on two PCs, production native WSS UI with valid TLS,
+  real OS input and lock/UAC/session changes, all outstanding Phase 3/4 LAN/NAT/relay/deployment checks.
+  Run instructions and recovery limits are in [README](README.md).
+
+### 6. Service-managed unattended access
+
+Extend Phase 5's explicitly enabled automatic access with service/agent lifecycle and startup after reboot.
+Access remains limited to trusted devices with host-owned authorization; pairing alone is insufficient.
 Architecture approved by the user on 2026-11-28: a Windows service in Session 0 for coordination and agent
 lifecycle, plus an agent in the target interactive user session for capture/input, connected through protected
 local IPC. Interactive describes the Windows session, not a requirement for manual user participation.

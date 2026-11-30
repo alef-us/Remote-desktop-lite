@@ -18,6 +18,7 @@ public static class SignalingApplication
         byte[] ownerHash = SignalingProtocol.TokenHash(ownerToken!);
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<RoomStore>();
+        builder.Services.AddSingleton<DeviceRoutes>();
         builder.Services.AddHostedService(services => services.GetRequiredService<RoomStore>());
         builder.Services.AddRateLimiter(options =>
         {
@@ -30,6 +31,12 @@ public static class SignalingApplication
             });
         });
         var app = builder.Build();
+        app.Use(async (context, next) =>
+        {
+            var size = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (size is { IsReadOnly: false }) size.MaxRequestBodySize = SignalingProtocol.MaxMessageBytes;
+            await next(context);
+        });
         app.Use(async (context, next) =>
         {
             context.Response.Headers.CacheControl = "no-store";
@@ -48,6 +55,34 @@ public static class SignalingApplication
             if (!SignalingProtocol.Matches(Bearer(context), ownerHash)) return Results.Unauthorized();
             var ticket = store.Create();
             return ticket is null ? Results.StatusCode(503) : Results.Ok(ticket);
+        }).RequireRateLimiting("signaling");
+        app.MapPost("/api/devices", (HttpContext context, DeviceRegistration registration, DeviceRoutes routes) =>
+        {
+            if (!SignalingProtocol.Matches(Bearer(context), ownerHash)) return Results.Unauthorized();
+            try
+            {
+                var ticket = routes.Register(registration);
+                return ticket == null ? Results.StatusCode(503) : Results.Ok(ticket);
+            }
+            catch (DeviceAuthenticationException) { return Results.BadRequest(); }
+        }).RequireRateLimiting("signaling");
+        app.MapPost("/api/devices/{id}/challenge", (string id, RoutingRequest request, DeviceRoutes routes) =>
+        {
+            try
+            {
+                var challenge = routes.ChallengeFor(id, request.PublicKey);
+                return challenge == null ? Results.StatusCode(403) : Results.Ok(challenge);
+            }
+            catch (DeviceAuthenticationException) { return Results.BadRequest(); }
+        }).RequireRateLimiting("signaling");
+        app.MapPost("/api/devices/{id}/connect", (string id, RoutingProof proof, DeviceRoutes routes) =>
+        {
+            try
+            {
+                var route = routes.Resolve(id, proof);
+                return route == null ? Results.StatusCode(403) : Results.Ok(route);
+            }
+            catch (DeviceAuthenticationException) { return Results.StatusCode(403); }
         }).RequireRateLimiting("signaling");
         app.Map("/api/rooms/{id}/{role}", RouteAsync).RequireRateLimiting("signaling");
         return app;
@@ -103,6 +138,7 @@ public static class SignalingApplication
 
     private static bool Allowed(string role, string kind) =>
         kind is "ice" or "ping" or "pong" or "disconnect" ||
-        (role == "host" && kind is "grant" or "offer" or "active" or "denied") ||
-        (role == "viewer" && kind is "hello" or "answer");
+        (role == "host" && kind is "grant" or "offer" or "active" or "denied" or "challenge" or
+            "host-proof" or "host-pair" or "pair-complete" or "pair-ready" or "signed-offer") ||
+        (role == "viewer" && kind is "hello" or "answer" or "identity" or "viewer-proof" or "viewer-pair" or "viewer-complete" or "signed-answer");
 }

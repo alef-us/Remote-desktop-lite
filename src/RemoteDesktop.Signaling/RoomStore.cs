@@ -28,6 +28,11 @@ public sealed class RoomStore(TimeProvider time) : BackgroundService
         return null;
     }
 
+    public void Revoke(string id)
+    {
+        if (_rooms.TryGetValue(id, out var room)) Remove(id, room);
+    }
+
     private void Remove(string id, SignalingRoom room)
     {
         _rooms.TryRemove(new KeyValuePair<string, SignalingRoom>(id, room));

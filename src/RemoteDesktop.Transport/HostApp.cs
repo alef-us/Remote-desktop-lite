@@ -18,11 +18,16 @@ public sealed class HostApp : Form
     private readonly IPAddress _bind;
     private readonly int _port, _fps;
     private readonly InternetSignaling? _internet;
+    private readonly string? _identityDirectory;
     private RoomTicket? _room;
     private readonly TextBox _invitation = new() { ReadOnly = true, Width = 650, Visible = false };
     private readonly ComboBox _monitors = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 500 };
     private readonly Label _status = new() { AutoSize = true, MaximumSize = new Size(650, 0) };
-    private readonly Button _disconnect = new() { Text = "Revoke / disconnect", AutoSize = true };
+    private readonly Button _disconnect = new() { Text = "Disconnect session", AutoSize = true };
+    private readonly Button _trusted = new() { Text = "Trusted devices", AutoSize = true, Enabled = false };
+    private readonly TextBox _identityDisplay = new() { ReadOnly = true, Width = 650, Visible = false };
+    private DeviceIdentity? _identity;
+    private bool _sessionAvailable = true;
     private readonly InputGate _gate = new();
     private readonly InputInjector _injector;
     private readonly CancellationTokenSource _lifetime = new();
@@ -34,22 +39,32 @@ public sealed class HostApp : Form
     private readonly System.Windows.Forms.Timer _expiryTimer = new() { Interval = 1000 };
     public int ExitCode { get; private set; }
 
-    public HostApp(IPAddress bind, int port, int fps, int seconds, Uri? server = null)
+    public HostApp(IPAddress bind, int port, int fps, int seconds, Uri? server = null, string? identityDirectory = null)
     {
         _bind = bind; _port = port; _fps = fps;
         _internet = server is null ? null : new InternetSignaling(server);
+        _identityDirectory = identityDirectory;
         _injector = new InputInjector(new SendInputSink(), _gate, () => SystemInformation.VirtualScreen);
-        Text = server is null ? "Remote Desktop Lite - attended LAN host" : "Remote Desktop Lite - attended WSS host";
-        ClientSize = new Size(700, 250);
+        Text = server is null ? "Remote Desktop Lite - attended LAN host" : "Remote Desktop Lite - WSS host";
+        ClientSize = new Size(700, 340);
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(12) };
         layout.Controls.Add(new Label { Text = server is null ? "Isolated LAN only: signaling is NOT encrypted." :
-            "HTTPS/WSS signaling: invitation required; host approval remains mandatory.", AutoSize = true });
+            "HTTPS/WSS: consent required unless automatic access is explicitly enabled for a paired device.", AutoSize = true });
         layout.Controls.Add(_monitors); layout.Controls.Add(_disconnect); layout.Controls.Add(_status);
         layout.Controls.Add(_invitation);
+        if (_internet != null || identityDirectory != null) { layout.Controls.Add(_identityDisplay); layout.Controls.Add(_trusted); }
         Controls.Add(layout);
         foreach (var monitor in MonitorInfo.List()) _monitors.Items.Add(monitor);
         _monitors.SelectedIndex = 0;
         _disconnect.Click += (_, _) => Revoke("Host revoked permission.");
+        _trusted.Click += (_, _) =>
+        {
+            if (_identity is null) return;
+            TrustDialogs.Manage(this, _identity, _monitors.SelectedItem as MonitorInfo, key =>
+            {
+                if (_permission?.DeviceId == DeviceAuthentication.Fingerprint(key)) Revoke("Trusted-device access stopped.");
+            }, error => { Revoke("Trust policy failed: " + error); _lifetime.Cancel(); });
+        };
         _expiryTimer.Tick += (_, _) =>
         {
             if (_permission?.Expired == true) Revoke("Resume permission expired; new approval required.");
@@ -59,7 +74,17 @@ public sealed class HostApp : Form
             if (seconds > 0) _lifetime.CancelAfter(TimeSpan.FromSeconds(seconds));
             SystemEvents.SessionSwitch += SessionSwitch;
             _expiryTimer.Start();
-            try { await ListenAsync(); }
+            try
+            {
+                if (_internet != null || _identityDirectory != null)
+                {
+                    _identity = TrustDialogs.Open(this, _identityDirectory);
+                    _identityDisplay.Visible = true;
+                    _identityDisplay.Text = "My fingerprint: " + _identity.Id;
+                    _trusted.Enabled = true;
+                }
+                await ListenAsync();
+            }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
             catch (Exception ex) { ExitCode = 1; SetStatus("Host stopped: " + ex.Message); }
             finally
@@ -67,6 +92,7 @@ public sealed class HostApp : Form
                 Revoke("Host stopped.");
                 SystemEvents.SessionSwitch -= SessionSwitch;
                 _listener?.Stop();
+                _trusted.Enabled = false;
                 _finished = true;
                 if (_stopping || seconds > 0) Close();
             }
@@ -87,7 +113,9 @@ public sealed class HostApp : Form
     {
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff or
             SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
-            BeginInvoke(() => Revoke("Windows session unavailable: " + e.Reason));
+            BeginInvoke(() => { _sessionAvailable = false; Revoke("Windows session unavailable: " + e.Reason); });
+        else if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+            BeginInvoke(() => _sessionAvailable = InteractiveDesktop.Available);
     }
 
     private void CloseGate()
@@ -132,13 +160,31 @@ public sealed class HostApp : Form
                 using var helloTimeout = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
                 if (_internet is null) helloTimeout.CancelAfter(TimeSpan.FromSeconds(10));
                 var hello = await signaling.ReceiveAsync(helloTimeout.Token);
-                if (hello.Kind != "hello") throw new InvalidDataException("Expected a session request.");
-                var credentials = JsonSerializer.Deserialize<SessionCredentials>(hello.Payload)
-                    ?? throw new InvalidDataException("Missing session credentials.");
+                ConnectionAuthentication? authentication = null;
+                SessionCredentials credentials;
+                if (_identity != null)
+                {
+                    _identity.EnsureCurrent();
+                    var request = await DeviceSession.AcceptAsync(signaling, hello, _identity,
+                        (key, name) => TrustDialogs.ConfirmPair(this, _identity, key, name), connection.Token);
+                    authentication = request.Authentication;
+                    credentials = request.Credentials;
+                }
+                else
+                {
+                    if (hello.Kind != "hello") throw new InvalidDataException("Expected a session request.");
+                    credentials = JsonSerializer.Deserialize<SessionCredentials>(hello.Payload)
+                        ?? throw new InvalidDataException("Missing session credentials.");
+                }
+                if (!_sessionAvailable || !InteractiveDesktop.Available)
+                {
+                    signaling.Send("denied", "Interactive Windows session is unavailable.");
+                    continue;
+                }
                 SessionPermission permission;
                 if (!string.IsNullOrEmpty(credentials.SessionId))
                 {
-                    if (_permission is null || !_permission.CanResume(credentials))
+                    if (_permission is null || !_permission.CanResume(credentials, authentication?.PeerId))
                     {
                         signaling.Send("denied", "Resume denied or expired. New host approval is required.");
                         continue;
@@ -147,8 +193,15 @@ public sealed class HostApp : Form
                 }
                 else
                 {
-                    SetStatus("Viewer requests access: " + accepted.Description);
-                    if (MessageBox.Show(this, $"Allow this client to VIEW and CONTROL the selected monitor?\n\n{accepted.Description}\n\n{(_internet is null ? "LAN identity is not verified." : "Invitation verified by the trusted signaling server; not permanent device pairing.")}",
+                    string peerDescription = authentication == null ? accepted.Description :
+                        authentication.PeerName + " [" + authentication.PeerId + "]";
+                    if (_monitors.SelectedItem is not MonitorInfo monitor || monitor.CurrentBounds is not { } bounds)
+                        throw new InvalidOperationException("Selected monitor is unavailable.");
+                    bool automatic = authentication?.RequestsAutomatic == true &&
+                        _identity?.Find(authentication.PeerKey) is { Confirmed: true, Automatic: { } automaticGrant } &&
+                        automaticGrant.Bounds == bounds && automaticGrant.MonitorDeviceName == monitor.DeviceName;
+                    SetStatus((automatic ? "Automatic access: " : "Viewer requests access: ") + peerDescription);
+                    if (!automatic && MessageBox.Show(this, $"Allow this client to VIEW and CONTROL the selected monitor?\n\n{peerDescription}\n\n{(_internet is null ? "LAN identity is not verified." : "Device signatures verified; pairing alone does not waive consent.")}",
                         "Remote access request", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                     {
                         signaling.Send("denied", "Host declined access.");
@@ -157,18 +210,23 @@ public sealed class HostApp : Form
                     if (connection.IsCancellationRequested) continue;
                     CloseGate();
                     if (_injector.HeldCount != 0) throw new InvalidOperationException("Cannot grant access while input release has failed.");
-                    if (_monitors.SelectedItem is not MonitorInfo monitor || monitor.CurrentBounds is not { } bounds)
-                        throw new InvalidOperationException("Selected monitor is unavailable.");
                     _permission?.Revoke();
-                    permission = _permission = new SessionPermission(bounds);
+                    permission = _permission = new SessionPermission(bounds, deviceId: authentication?.PeerId);
                     credentials = permission.Grant.Credentials;
                 }
                 admittedPermission = permission;
                 _monitors.Enabled = false;
                 signaling.Send("grant", JsonSerializer.Serialize(permission.Grant));
-                await ServeAsync(signaling, permission, credentials, connection.Token);
+                await ServeAsync(signaling, permission, credentials, authentication, connection.Token);
             }
             catch (SessionEndedException ex) { Revoke(ex.Message); }
+            catch (DeviceAuthenticationException ex)
+            {
+                try { signaling.Send("denied", "Device authentication or pairing failed."); }
+                catch (IOException notification) { SetStatus("Rejection notification failed: " + notification.Message); }
+                if (admittedPermission != null) Revoke("Device authentication failed: " + ex.Message);
+                else SetStatus("Device request rejected: " + ex.Message);
+            }
             catch (InvalidDataException ex)
             {
                 if (admittedPermission != null) Revoke("Protocol rejected: " + ex.Message);
@@ -217,7 +275,8 @@ public sealed class HostApp : Form
             {
                 if (_room is null)
                 {
-                    _room = await _internet.CreateAsync(_lifetime.Token);
+                    _room = await _internet.CreateAsync(_lifetime.Token, _identity == null ? null :
+                        new DeviceRegistration(_identity.PublicKey, _identity.Peers.Where(peer => peer.Confirmed).Select(peer => peer.PublicKey).ToArray()));
                     _invitation.Visible = true;
                     _invitation.Text = _room.RoomId + ":" + _room.ViewerToken;
                     SetStatus($"Invitation ready until {_room.InvitationExpiresAt.LocalDateTime:t}; share privately.");
@@ -238,14 +297,17 @@ public sealed class HostApp : Form
         }
     }
 
-    private async Task ServeAsync(ISignaling signaling, SessionPermission permission, SessionCredentials credentials, CancellationToken ct)
+    private async Task ServeAsync(ISignaling signaling, SessionPermission permission, SessionCredentials credentials,
+        ConnectionAuthentication? authentication, CancellationToken ct)
     {
-        using var link = new PeerLink(signaling, true);
+        using var link = new PeerLink(signaling, true, authentication, JsonSerializer.Serialize(permission.Grant));
         _link = link;
-        link.Status += SetStatus;
+        string peerText = authentication == null ? "LAN client" : authentication.PeerName + " [" + authentication.PeerId[..12] + "]";
+        link.Status += status => SetStatus(permission.Active ? "ACTIVE: " + peerText + "; " + status : status);
         link.Input += message =>
         {
             if (!permission.Active || !_gate.IsOpen) return;
+            if (!_sessionAvailable || !InteractiveDesktop.Available) throw new SessionEndedException("Interactive desktop unavailable.");
             var result = message.Apply(_injector, permission.MonitorBounds);
             if (result != InjectResult.Sent) throw new InvalidOperationException($"Remote input {result}; Win32 error {_injector.LastWin32Error}.");
         };
@@ -257,12 +319,15 @@ public sealed class HostApp : Form
             var ready = link.Ready.WaitAsync(TimeSpan.FromSeconds(20), ct);
             if (await Task.WhenAny(pump, ready) == pump) await pump;
             await ready;
+            _identity?.EnsureCurrent();
+            if (!_sessionAvailable || !InteractiveDesktop.Available)
+                throw new SessionEndedException("Interactive desktop unavailable during setup.");
             if (!ReferenceEquals(_permission, permission) || !permission.Activate(credentials))
                 throw new SessionEndedException("Permission expired or was revoked during connection setup.");
             if (_injector.HeldCount != 0) throw new InvalidOperationException("Input release failed; cannot resume.");
             _gate.Open();
             link.ConfirmActivation();
-            SetStatus("ACTIVE: selected monitor is being viewed and controlled.");
+            SetStatus("ACTIVE: " + peerText + " is viewing and controlling the selected monitor.");
             captureTask = CaptureAsync(link, permission, lifetime.Token);
             await await Task.WhenAny(pump, captureTask);
         }
@@ -282,6 +347,7 @@ public sealed class HostApp : Form
         {
             _expiryTimer.Dispose();
             _lifetime.Dispose();
+            _identity?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -290,8 +356,8 @@ public sealed class HostApp : Form
     {
         using var capture = new MonitorCapture();
         using var encoder = new VpxVideoEncoder();
-        var monitor = MonitorInfo.List().FirstOrDefault(m => m.CurrentBounds == permission.MonitorBounds)
-            ?? throw new InvalidOperationException("Approved monitor changed.");
+        if (_monitors.SelectedItem is not MonitorInfo monitor || monitor.CurrentBounds != permission.MonitorBounds)
+            throw new InvalidOperationException("Approved monitor changed.");
         string? captureError = null;
         capture.Faulted += error => Volatile.Write(ref captureError, error);
         capture.Start(monitor.Handle);
@@ -300,6 +366,9 @@ public sealed class HostApp : Form
             while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(1.0 / _fps), ct);
+                _identity?.EnsureCurrent();
+                if (!_sessionAvailable || !InteractiveDesktop.Available)
+                    throw new SessionEndedException("Interactive desktop unavailable during capture.");
                 if (Volatile.Read(ref captureError) is { } error) throw new InvalidOperationException("Capture: " + error);
                 if (monitor.CurrentBounds != permission.MonitorBounds)
                     throw new InvalidOperationException("Monitor configuration changed; new approval required.");

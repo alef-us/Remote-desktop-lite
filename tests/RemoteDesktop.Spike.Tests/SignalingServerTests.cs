@@ -194,7 +194,7 @@ public sealed class SignalingServerTests
         Assert.True(room.Expired);
     }
 
-    private sealed class Server : IAsyncDisposable
+    internal sealed class Server : IAsyncDisposable
     {
         private readonly WebApplication _app;
         private readonly X509Certificate2 _certificate;

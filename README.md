@@ -168,13 +168,16 @@ about two different NATs. Do not expose this development setup publicly as a com
 
    Copy the `room-id:secret` invitation from the host's read-only field into the viewer's private invitation
    dialog. Share it only with the intended participant through a separate trusted channel. The first
-   connection must occur within 15 minutes. The host still approves viewing and control explicitly.
-   Device-key pairing is not implemented; the signaling server is trusted with session metadata.
+   connection must occur within 15 minutes. Select unpaired attended access or Pair a new device.
+   Attended access and initial pairing still require host confirmation. See Phase 5 below for trusted access.
+   The signaling server remains trusted with session metadata, not with paired-device private keys.
 
 After activation, network loss retains the session for up to five minutes using the same invitation credentials
 and host-side reconnect secret. Failed attempts do not extend this window. Explicit disconnect/revocation,
-host exit or Windows session loss require a new invitation/approval; restarting the signaling server loses
-its memory-only rooms and also requires a new invitation. The host prepares a fresh invitation when a room
+host exit or Windows session loss invalidate the current session. Unpaired access requires a new invitation/
+approval; paired access can establish a fresh authenticated session through stable device routing.
+Restarting the signaling server loses its memory-only rooms/routes; the running host registers again.
+The host prepares a fresh invitation when a room
 is reported expired or revoked. Direct LAN mode is still available only when `--server` is omitted; it is not
 an automatic fallback if WSS fails.
 
@@ -191,3 +194,88 @@ role/duplicate-connection rejection, invitation/resume expiry, revocation and ex
 TLS fixtures pin only their own generated certificate; no test installs a trusted root or turns off
 certificate validation in production clients. Manual native-UI WSS smoke testing with the trusted development
 certificate and the outstanding two-PC LAN/NAT checks remain acceptance work.
+
+## Phase 5 - device pairing and opt-in automatic access
+
+The native WSS applications now use persistent Windows-profile identities, mutual key proof and signed
+WebRTC negotiation. Plain direct LAN mode remains the explicitly isolated attended prototype; it does
+not acquire automatic-access permissions or silently become a secured fallback.
+
+### Pair once
+
+1. Start host and viewer in WSS mode using the Phase 4 setup above. Each displays its own full SHA-256
+   public-key fingerprint. The first run creates a non-exportable ECDSA P-256 key in the current user's
+   Windows CNG software key store and a profile-local trust policy.
+2. Share a private 15-minute invitation. In the viewer dialog, choose **Pair a new device**.
+3. Compare **both complete fingerprints** through an independent trusted channel (in person or a trusted
+   call). Do not treat data relayed by the signaling broker as an independent check. On each device,
+   check the verification box and confirm pairing; the confirmation button is disabled by default.
+   This implementation uses full fingerprints, not QR codes or shortened numeric codes.
+4. The host still approves the initial view/control session. Pairing alone never enables automatic access.
+   Interrupted pairing can leave an entry marked **pairing incomplete**. Such an entry cannot enable
+   automatic access; explicitly pair again or forget it. There is no silent key replacement.
+
+For a same-PC native smoke test, the two processes need different simulated identities. Keep the host's
+default profile and start the viewer with a separate, persistent test path:
+
+```powershell
+dotnet run --project src\RemoteDesktop.Transport --no-build -- viewer --server https://localhost:7443 --identity-directory "$env:LOCALAPPDATA\RemoteDesktopLite\ViewerSmoke"
+```
+
+This isolates a test identity; it does not export or copy a private key. Use the same directory on later
+test runs. Normal two-PC use needs no override. Changing the path creates another identity and requires
+new pairing. `--identity-directory` is available only in explicit WSS mode.
+
+### Allow selected devices without per-session confirmation
+
+On the host, select the intended monitor, open **Trusted devices**, select a fully paired controller and
+choose **Enable automatic**. Confirm the separate view/control warning; automatic access is off by default.
+The grant is restricted to that monitor's device name and bounds. A different monitor or changed bounds
+requires attended approval or explicit reconfiguration of the automatic grant.
+
+In the viewer's connection dialog, select the saved trusted host instead of pasting an invitation.
+The running host registers its stable public-key identity and admitted paired controllers with the broker.
+The viewer obtains a room credential only after a fresh, single-use private-key proof; the routing challenge
+expires at two minutes. An admission token is not permission to view/control: native endpoints still verify
+fresh mutual proofs, their pinned keys, signed SDP (including both DTLS fingerprints), and host-owned policy.
+The owner credential remains host-side; it is never given to the viewer. Names/IP addresses are not identity.
+
+The host application must already be running in an available, unlocked interactive Windows session.
+No service, startup after reboot, Windows login, lock-screen or UAC control is added.
+
+| Host control | Result |
+|---|---|
+| Disconnect session | End capture/input, release held input and invalidate resume; preserve pairing and automatic grant. The viewer stops retries, but a deliberate new connection may be accepted automatically. This is not a ban. |
+| Disable automatic | End current access/resume; preserve pairing. New connections require host consent until explicitly enabled again. |
+| Forget device | End current access/resume; remove trust and routing admission. Trusted access requires fresh pairing. |
+
+Network-loss resume retains the five-minute limit and requires the same device identity, session secret and
+fresh connection-bound proof. Expiry does not delete pairing/automatic grants; reopen the viewer for a new
+session. Explicit denial/disconnect stops its reconnect loop. Lock/sign-out, Secure Desktop unavailability
+or host exit invalidate current access; restart/unlock never makes the old session valid again.
+If the broker has not yet received the host's registration, a trusted connection fails explicitly; retry
+after the host reports a ready invitation. Only one controller/session is supported.
+
+### Key storage, reset and validation
+
+Default policy location: `%LOCALAPPDATA%\RemoteDesktopLite\Identity\identity.json`.
+The folder's ACL allows the current Windows profile; it stores public keys, pairing state and local grants,
+not private keys. CNG stores the non-exportable signing key for that user. Writes are atomic and serialized;
+unexpected store changes/loss fail closed rather than overwriting another application's changes.
+Run one host instance for an identity; reopen other instances if the shared policy changes.
+This protects against other ordinary Windows users, not administrators or malware running as the owner.
+TPM-backed storage, private-key backup/export and service-account key access are not implemented.
+
+A missing/corrupt/mismatched key or policy produces an explicit error and a reset confirmation defaulting
+to No. Reset removes this identity and all its local trust. Other devices must forget the old entry and
+independently verify fresh pairing; there is no automatic recovery or migration.
+
+Tests cover CNG persistence/non-exportability, corrupt/lost/concurrently changed storage, incomplete pairing,
+fresh mutual WSS proof, replay/role/session/grant/SDP substitution, signed WebRTC video/DataChannel delivery
+and reconnect, real host monitor-scoped automatic admission and disconnect/disable/forget controls, and
+owner-protected stable routing with admitted-key proof, single-use challenges and exact expiry.
+Test profiles and CNG keys are created separately and deleted after use; no production identity or trust
+store is reset by tests. OS input tests continue to use a fake sink or send no OS input.
+
+**Local validation is not release acceptance.** Manual two-PC fingerprint pairing, native WSS UI, actual OS
+input, lock/UAC and different-NAT/direct/forced-relay checks remain pending with the Phase 3/4 acceptance debt.

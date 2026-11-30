@@ -18,13 +18,14 @@ public sealed class InternetSignaling(Uri server)
         return uri;
     }
 
-    public async Task<RoomTicket> CreateAsync(CancellationToken ct)
+    public async Task<RoomTicket> CreateAsync(CancellationToken ct, DeviceRegistration? registration = null)
     {
         string? owner = Environment.GetEnvironmentVariable("RDL_OWNER_TOKEN");
         if (!SignalingProtocol.ValidToken(owner)) throw new InvalidOperationException("Set RDL_OWNER_TOKEN for the host.");
         using var client = new HttpClient { BaseAddress = _server, Timeout = TimeSpan.FromSeconds(10) };
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", owner);
-        using var response = await client.PostAsync("api/rooms", null, ct);
+        using var response = registration == null ? await client.PostAsync("api/rooms", null, ct) :
+            await client.PostAsJsonAsync("api/devices", registration, ct);
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Room creation rejected: HTTP {(int)response.StatusCode}.");
         var ticket = await response.Content.ReadFromJsonAsync<RoomTicket>(ct)
             ?? throw new InvalidDataException("Server returned no room ticket.");
@@ -34,6 +35,27 @@ public sealed class InternetSignaling(Uri server)
         return ticket;
     }
 
+    public async Task<ViewerRoute> ResolveAsync(string hostKey, IDeviceSigner viewer, CancellationToken ct)
+    {
+        string hostId = DeviceAuthentication.Fingerprint(hostKey);
+        using var client = new HttpClient { BaseAddress = _server, Timeout = TimeSpan.FromSeconds(10) };
+        using var challengeResponse = await client.PostAsJsonAsync($"api/devices/{hostId}/challenge",
+            new RoutingRequest(viewer.PublicKey), ct);
+        if (!challengeResponse.IsSuccessStatusCode)
+            throw new DeviceAuthenticationException($"Trusted host is unavailable or has not admitted this device: HTTP {(int)challengeResponse.StatusCode}.");
+        var challenge = await challengeResponse.Content.ReadFromJsonAsync<RoutingChallenge>(ct)
+            ?? throw new InvalidDataException("Missing routing challenge.");
+        if (!SignalingProtocol.ValidToken(challenge.Nonce)) throw new InvalidDataException("Invalid routing challenge.");
+        var proof = new RoutingProof(viewer.PublicKey, challenge.Nonce,
+            viewer.Sign(DeviceAuthentication.RoutingTranscript(hostId, viewer.PublicKey, challenge.Nonce)));
+        using var response = await client.PostAsJsonAsync($"api/devices/{hostId}/connect", proof, ct);
+        if (!response.IsSuccessStatusCode) throw new DeviceAuthenticationException("Trusted-device routing proof was rejected.");
+        var route = await response.Content.ReadFromJsonAsync<ViewerRoute>(ct)
+            ?? throw new InvalidDataException("Missing trusted-device route.");
+        if (!Guid.TryParseExact(route.RoomId, "N", out _) || !SignalingProtocol.ValidToken(route.ViewerToken))
+            throw new InvalidDataException("Invalid trusted-device route.");
+        return route;
+    }
     public async Task<ISignaling> ConnectAsync(string roomId, string role, string token, CancellationToken ct)
     {
         if (!Guid.TryParseExact(roomId, "N", out _) || !SignalingProtocol.ValidToken(token) || role is not ("host" or "viewer"))
